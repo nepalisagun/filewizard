@@ -1,8 +1,71 @@
+{% macro voice_select(prefix, label="Voice Model") %}
+                                <div class="form-control">
+                                    <label for="{{ prefix }}-tts-model-select">{{ label }}</label>
+                                    <div class="voice-row">
+                                        <select id="{{ prefix }}-tts-model-select" required></select>
+                                        <button type="button" class="icon-button voice-sample-button" data-voice-select="{{ prefix }}" title="Listen to this voice" aria-label="Listen to this voice"><i class="fa">&#xf04b;</i></button>
+                                    </div>
+                                </div>
+{%- endmacro %}
+{% macro pdf_options(prefix) %}
+                                    <div class="form-control">
+                                        <label for="{{ prefix }}-pdf-action">Action</label>
+                                        <select id="{{ prefix }}-pdf-action"></select>
+                                    </div>
+                                    <div class="form-control" data-pdf-field="{{ prefix }}-split" hidden>
+                                        <label for="{{ prefix }}-pdf-split-every">Pages per file</label>
+                                        <input type="number" id="{{ prefix }}-pdf-split-every" class="text-input" min="1" max="5000" value="1">
+                                    </div>
+                                    <div class="form-control" data-pdf-field="{{ prefix }}-rotate" hidden>
+                                        <label for="{{ prefix }}-pdf-rotate">Direction</label>
+                                        <select id="{{ prefix }}-pdf-rotate">
+                                            <option value="90">Right (90°)</option>
+                                            <option value="270">Left (90°)</option>
+                                            <option value="180">Upside down (180°)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-control" data-pdf-field="{{ prefix }}-compress" hidden>
+                                        <label for="{{ prefix }}-pdf-compress">Quality</label>
+                                        <select id="{{ prefix }}-pdf-compress">
+                                            <option value="medium">Medium (150 dpi)</option>
+                                            <option value="high">High (300 dpi)</option>
+                                            <option value="small">Smallest (72 dpi)</option>
+                                        </select>
+                                    </div>
+{%- endmacro %}
+{% macro tts_options(prefix) %}
+                                <details class="more-options">
+                                    <summary>Output format and skipping</summary>
+                                    <div class="form-control">
+                                        <label for="{{ prefix }}-tts-format-select">Output</label>
+                                        <select id="{{ prefix }}-tts-format-select">
+                                            <option value="wav">WAV</option>
+                                            <option value="mp3">MP3</option>
+                                            <option value="m4b">Audiobook (M4B)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-control">
+                                        <label for="{{ prefix }}-tts-skip-characters">Characters not to read</label>
+                                        <input type="text" id="{{ prefix }}-tts-skip-characters" class="text-input" maxlength="100" value="{{ skip_characters }}" autocomplete="off" spellcheck="false">
+                                    </div>
+                                    <div class="form-control">
+                                        <label for="{{ prefix }}-tts-skip-chapters">Chapters to skip</label>
+                                        <input type="text" id="{{ prefix }}-tts-skip-chapters" class="text-input" maxlength="1000" placeholder="1-3, 7, Appendix" autocomplete="off"
+                                               title="Numbers, ranges or words from the title, separated by commas. Applies to EPUB and Markdown files.">
+                                    </div>
+                                    <div class="form-control">
+                                        <label class="checkbox-label" for="{{ prefix }}-tts-front-matter-checkbox">
+                                            <input type="checkbox" id="{{ prefix }}-tts-front-matter-checkbox" checked>
+                                            <span>Skip cover, contents, index …</span>
+                                        </label>
+                                    </div>
+                                </details>
+{%- endmacro %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>File Wizard</title>
     <link rel="stylesheet" href="{{ url_for('static', path='/vendor/font-awesome/css/font-awesome.min.css') }}?v={{ static_version }}">
     <link rel="stylesheet" href="{{ url_for('static', path='/vendor/choices/choices.min.css') }}?v={{ static_version }}">
@@ -17,6 +80,7 @@
         <div class="login-box">
             <h1>File Wizard</h1>
             <p>Please log in to continue.</p>
+            <div id="login-error-banner" class="login-error-banner" role="alert" style="display: none;"></div>
             <button id="login-button" class="login-button-style">Login</button>
         </div>
     </div>
@@ -26,7 +90,7 @@
             <div class="header-actions">
                 {% if user and not local_only_mode %}
                     <div id="user-info-container" class="user-info-container" style="z-index: 3;">
-                    <span class="user-info">Logged in as {{ user.name }}</span>
+                    <span class="user-info"><span class="user-info-prefix">Logged in as </span>{{ user.name }}</span>
                     <a href="/logout" title="Logout" class="settings-link">Logout</a>
                     </div>
                 {% endif %}
@@ -74,13 +138,23 @@
 
                             <fieldset class="action-fieldset">
                                 <legend><h2>Transcribe A/V</h2></legend>
-                                <div class="form-control">
-                                    <label for="main-model-size-select">Model Size</label>
-                                    <select name="model_size" id="main-model-size-select">
-                                        {% for model in whisper_models %}
-                                        <option value="{{ model }}">{{ model }}</option>
-                                        {% endfor %}
-                                    </select>
+                                <div class="field-row">
+                                    <div class="form-control">
+                                        <label for="main-model-size-select">Model</label>
+                                        <select name="model_size" id="main-model-size-select">
+                                            {% for model in whisper_models %}
+                                            <option value="{{ model }}">{{ model }}</option>
+                                            {% endfor %}
+                                        </select>
+                                    </div>
+                                    <div class="form-control">
+                                        <label for="main-whisper-language-select">Language</label>
+                                        <select name="language" id="main-whisper-language-select">
+                                            {% for code, label in whisper_languages %}
+                                            <option value="{{ code }}">{{ label }}</option>
+                                            {% endfor %}
+                                        </select>
+                                    </div>
                                 </div>
                                 <div class="form-control">
                                     <label class="checkbox-label" for="main-timestamps-checkbox">
@@ -88,16 +162,42 @@
                                         <span>Generate Timestamps</span>
                                     </label>
                                 </div>
+                                {% if url_import_enabled %}
+                                <details class="more-options">
+                                    <summary>Use a YouTube or podcast link</summary>
+                                    <div class="form-control">
+                                        <input type="url" id="main-url-input" class="text-input" maxlength="2048" placeholder="https://…" autocomplete="off" aria-label="YouTube or podcast link">
+                                    </div>
+                                    <button type="button" id="start-url-transcription-btn" class="main-action-button">Transcribe Link</button>
+                                </details>
+                                {% endif %}
                                 <button type="button" id="start-transcription-btn" class="main-action-button">Start Transcription</button>
                             </fieldset>
 
                             <fieldset class="action-fieldset">
                                 <legend><h2>Text-to-Speech</h2></legend>
-                                <div class="form-control">
-                                    <label for="main-tts-model-select">Voice Model</label>
-                                    <select name="model_name" id="main-tts-model-select" required></select>
-                                </div>
+                                {{- voice_select("main") }}
+                                {{- tts_options("main") }}
                                 <button type="button" id="start-tts-btn" class="main-action-button">Start Synthesis</button>
+                            </fieldset>
+
+                            <fieldset class="action-fieldset tool-fieldset">
+                                <legend><h2>PDF Tools</h2></legend>
+                                <div class="tool-row">
+                                    {{- pdf_options("main") }}
+                                    <button type="button" id="start-pdf-btn" class="main-action-button">Open Editor</button>
+                                </div>
+                            </fieldset>
+
+                            <fieldset class="action-fieldset tool-fieldset">
+                                <legend><h2>Split Text (TXT, MD)</h2></legend>
+                                <div class="tool-row">
+                                    <div class="form-control">
+                                        <label for="main-split-parts">Number of files</label>
+                                        <input type="number" id="main-split-parts" class="text-input" min="2" max="1000" value="10">
+                                    </div>
+                                    <button type="button" id="start-split-btn" class="main-action-button">Split Text</button>
+                                </div>
                             </fieldset>
                         </div>
                     </form>
@@ -106,16 +206,37 @@
                 <section id="job-history">
                     <div class="history-header">
                         <h2>History</h2>
-                        <div class="history-actions">
-                            <button id="delete-selected-btn" class="main-action-button" disabled>Delete Selected</button>
-                            <button id="download-selected-btn" class="main-action-button" disabled>Download Selected as ZIP</button>
+                        <div id="history-actions" class="history-actions" hidden>
+                            <button type="button" id="delete-selected-btn" class="main-action-button">Delete</button>
+                            <button type="button" id="download-selected-btn" class="main-action-button">Download ZIP</button>
                         </div>
+                    </div>
+                    <div class="history-filters">
+                        <input type="search" id="history-search-input" class="history-filter-input" placeholder="Search filename..." aria-label="Search job history by filename">
+                        <select id="history-status-filter" class="history-filter-select" aria-label="Filter by status">
+                            <option value="">All statuses</option>
+                            <option value="completed">Completed</option>
+                            <option value="processing">Processing</option>
+                            <option value="pending">Pending</option>
+                            <option value="failed">Failed</option>
+                            <option value="cancelled">Cancelled</option>
+                        </select>
+                        <select id="history-task-filter" class="history-filter-select" aria-label="Filter by task">
+                            <option value="">All tasks</option>
+                            <option value="conversion">Conversion</option>
+                            <option value="ocr">OCR</option>
+                            <option value="transcription">Transcription</option>
+                            <option value="tts">Text-to-Speech</option>
+                            <option value="pdf">PDF Tools</option>
+                            <option value="split_text">Split Text</option>
+                            <option value="unzip">ZIP Batch</option>
+                        </select>
                     </div>
                     <div class="table-wrapper">
                         <table id="job-table">
                             <thead>
                                 <tr>
-                                    <th class="select-col"><input type="checkbox" id="select-all-jobs"></th>
+                                    <th class="select-col"><label class="select-box"><input type="checkbox" id="select-all-jobs" aria-label="Select all"></label></th>
                                     <th>File</th>
                                     <th>File Size</th>
                                     <th>Task</th>
@@ -127,6 +248,9 @@
                             <tbody id="job-list-body">
                                 </tbody>
                         </table>
+                    </div>
+                    <div id="history-pagination" class="history-pagination" style="display: none;">
+                        <button type="button" id="load-more-jobs-btn" class="main-action-button load-more-button">Load More</button>
                     </div>
                 </section>
             </main>
@@ -140,20 +264,16 @@
     </div>
     <div id="action-dialog" class="dialog-overlay">
         <div class="dialog-box">
-            <h2>Choose Action</h2>
-            <p><span id="dialog-file-count"></span> file(s) dropped. What would you like to do?</p>
+            <h2 id="dialog-title">Choose Action</h2>
+            <p id="dialog-description"></p>
             
             <div id="dialog-initial-actions" class="dialog-actions">
                 <button id="dialog-action-convert">Convert</button>
                 <button id="dialog-action-ocr">OCR</button>
                 <button id="dialog-action-transcribe">Transcribe</button>
-                <div class="form-control">
-                    <label class="checkbox-label" for="dialog-timestamps-checkbox">
-                        <input type="checkbox" id="dialog-timestamps-checkbox" name="timestamps">
-                        <span>Generate Timestamps</span>
-                    </label>
-                </div>
                 <button id="dialog-action-tts">Synthesize Speech</button>
+                <button id="dialog-action-pdf">PDF Tools</button>
+                <button id="dialog-action-split">Split Text</button>
             </div>
             
             <div id="dialog-convert-view" style="display: none;">
@@ -167,10 +287,50 @@
                 </div>
             </div>
 
-            <div id="dialog-tts-view" style="display: none;">
+            <div id="dialog-ocr-view" style="display: none;">
                 <div class="form-control" style="text-align: left; margin-bottom: 1rem;">
-                    <label for="dialog-tts-model-select">Voice Model</label>
-                    <select id="dialog-tts-model-select" required></select>
+                    <label for="dialog-ocr-language-select">Document Language</label>
+                    <select id="dialog-ocr-language-select" multiple></select>
+                </div>
+                <div class="dialog-actions">
+                    <button id="dialog-start-ocr">Start OCR</button>
+                    <button id="dialog-back-ocr" class="dialog-secondary-action">Back</button>
+                </div>
+            </div>
+
+            <div id="dialog-transcribe-view" style="display: none;">
+                <div class="form-control" style="text-align: left; margin-bottom: 0.75rem;">
+                    <label for="dialog-model-size-select">Model Size</label>
+                    <select id="dialog-model-size-select">
+                        {% for model in whisper_models %}
+                        <option value="{{ model }}">{{ model }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="form-control" style="text-align: left; margin-bottom: 0.75rem;">
+                    <label for="dialog-whisper-language-select">Language</label>
+                    <select id="dialog-whisper-language-select">
+                        {% for code, label in whisper_languages %}
+                        <option value="{{ code }}">{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="form-control" style="text-align: left; margin-bottom: 1rem;">
+                    <label class="checkbox-label" for="dialog-timestamps-checkbox">
+                        <input type="checkbox" id="dialog-timestamps-checkbox" name="timestamps">
+                        <span>Generate Timestamps</span>
+                    </label>
+                </div>
+                <div class="dialog-actions">
+                    <button id="dialog-start-transcription">Start Transcription</button>
+                    <button id="dialog-back-transcribe" class="dialog-secondary-action">Back</button>
+                </div>
+            </div>
+
+            <div id="dialog-tts-view" style="display: none;">
+                <div class="dialog-fields">
+                {{- voice_select("dialog") }}
+                {{- tts_options("dialog") }}
                 </div>
                 <div class="dialog-actions">
                     <button id="dialog-start-tts">Start Synthesis</button>
@@ -178,16 +338,109 @@
                 </div>
             </div>
 
+            <div id="dialog-pdf-view" style="display: none;">
+                <div class="dialog-fields">
+                {{- pdf_options("dialog") }}
+                </div>
+                <div class="dialog-actions">
+                    <button id="dialog-start-pdf">Open Editor</button>
+                    <button id="dialog-back-pdf" class="dialog-secondary-action">Back</button>
+                </div>
+            </div>
+
+            <div id="dialog-split-view" style="display: none;">
+                <div class="dialog-fields">
+                    <div class="form-control">
+                        <label for="dialog-split-parts">Number of files</label>
+                        <input type="number" id="dialog-split-parts" class="text-input" min="2" max="1000" value="10">
+                    </div>
+                </div>
+                <div class="dialog-actions">
+                    <button id="dialog-start-split">Split Text</button>
+                    <button id="dialog-back-split" class="dialog-secondary-action">Back</button>
+                </div>
+            </div>
+
             <button id="dialog-action-cancel" class="dialog-cancel">Cancel</button>
         </div>
     </div>
+
+    <div id="preview-dialog" class="dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="preview-dialog-filename">
+        <div class="dialog-box preview-dialog-box">
+            <div class="preview-dialog-header">
+                <h2 id="preview-dialog-filename" class="preview-dialog-filename"></h2>
+                <button type="button" id="preview-close-btn" class="dialog-cancel preview-close-btn" aria-label="Close preview">&times;</button>
+            </div>
+            <p id="preview-dialog-note" class="preview-dialog-note" hidden></p>
+            <pre id="preview-dialog-content" class="preview-dialog-content" hidden></pre>
+            <textarea id="preview-dialog-editor" class="preview-dialog-content preview-dialog-editor" spellcheck="false" aria-label="File content" hidden></textarea>
+            <div id="preview-dialog-media" class="preview-dialog-media" hidden></div>
+            <div class="preview-dialog-actions">
+                <button type="button" id="preview-save-btn" class="main-action-button" hidden disabled>Save</button>
+                <button type="button" id="preview-copy-btn" class="main-action-button">Copy</button>
+                <button type="button" id="preview-edit-pages-btn" class="main-action-button" hidden>Edit Pages</button>
+                <a id="preview-download-link" class="download-button" download hidden><i class="fa">&#xf019;</i> Download</a>
+            </div>
+        </div>
+    </div>
+
+    <div id="pdf-editor" class="dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="pdf-editor-title">
+        <div class="dialog-box pdf-editor-box">
+            <div class="preview-dialog-header">
+                <h2 id="pdf-editor-title">Arrange PDF Pages</h2>
+                <button type="button" id="pdf-editor-close" class="dialog-cancel preview-close-btn" aria-label="Close editor">&times;</button>
+            </div>
+            <div class="pdf-editor-toolbar">
+                <input type="file" id="pdf-editor-files" accept=".pdf,application/pdf" multiple hidden>
+                <button type="button" class="icon-button" data-pdf-command="add"><i class="fa">&#xf067;</i> Add PDFs</button>
+                <button type="button" class="icon-button" data-pdf-command="all">Select all</button>
+                <span class="pdf-editor-group">
+                    <button type="button" class="icon-button" data-pdf-command="left" title="Rotate left" aria-label="Rotate left"><i class="fa">&#xf0e2;</i></button>
+                    <button type="button" class="icon-button" data-pdf-command="right" title="Rotate right" aria-label="Rotate right"><i class="fa">&#xf01e;</i></button>
+                    <button type="button" class="icon-button" data-pdf-command="back" title="Move towards the start (Alt+Left)" aria-label="Move towards the start"><i class="fa">&#xf060;</i></button>
+                    <button type="button" class="icon-button" data-pdf-command="forth" title="Move towards the end (Alt+Right)" aria-label="Move towards the end"><i class="fa">&#xf061;</i></button>
+                    <button type="button" class="icon-button" data-pdf-command="remove" title="Remove (Del)" aria-label="Remove"><i class="fa">&#xf1f8;</i></button>
+                </span>
+                <button type="button" class="icon-button" data-pdf-command="undo">Undo</button>
+                <span id="pdf-editor-status" class="pdf-editor-status" role="status"></span>
+            </div>
+            <div id="pdf-editor-pages" class="pdf-editor-pages"></div>
+            <div class="pdf-editor-footer">
+                <div class="form-control pdf-editor-name">
+                    <label for="pdf-editor-name">File name</label>
+                    <input type="text" id="pdf-editor-name" class="text-input" maxlength="200" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="form-control">
+                    <label for="pdf-editor-split">Pages per file</label>
+                    <input type="number" id="pdf-editor-split" class="text-input" min="1" max="5000" placeholder="All in one">
+                </div>
+                <div class="form-control">
+                    <label for="pdf-editor-compress">Compression</label>
+                    <select id="pdf-editor-compress">
+                        <option value="">None</option>
+                        <option value="high">High quality</option>
+                        <option value="medium">Medium</option>
+                        <option value="small">Smallest</option>
+                    </select>
+                </div>
+                <button type="button" id="pdf-editor-save" class="main-action-button">Create PDF</button>
+            </div>
+        </div>
+    </div>
+    <!-- The ⋮ menu of a history row; on wide screens the row has its own buttons for this. -->
+    <div id="row-menu" class="row-menu" role="menu" aria-label="More actions" hidden>
+        <button type="button" role="menuitem" data-menu-action="preview"><i class="fa" aria-hidden="true">&#xf06e;</i>Preview</button>
+        <button type="button" role="menuitem" data-menu-action="continue"><i class="fa" aria-hidden="true">&#xf061;</i>Use in another task</button>
+        <button type="button" role="menuitem" data-menu-action="details"><i class="fa" aria-hidden="true">&#xf05a;</i>Details</button>
+    </div>
     <div id="format-counter" class="format-counter" style="display: none;">
-        <span id="input-format-count"></span> in | <span id="output-format-count"></span> out
+        <span><span id="input-format-count"></span> in</span><span class="footer-divider" aria-hidden="true"></span><span><span id="output-format-count"></span> out</span>
     </div>
     <!-- Server-side configuration for script.js. A data block (not executed) keeps inline scripts out so the CSP can forbid them. -->
-    <script type="application/json" id="app-config">{{ {"conversionTools": conversion_tools, "uploadLimits": upload_limits, "user": user, "local_only_mode": local_only_mode} | tojson }}</script>
+    <script type="application/json" id="app-config">{{ {"conversionTools": conversion_tools, "uploadLimits": upload_limits, "user": user, "local_only_mode": local_only_mode, "previewExtensions": preview_extensions} | tojson }}</script>
 
     <script src="{{ url_for('static', path='/vendor/choices/choices.min.js') }}?v={{ static_version }}"></script>
+    <script src="{{ url_for('static', path='/js/pdf-editor.js') }}?v={{ static_version }}"></script>
     <script src="{{ url_for('static', path='/js/script.js') }}?v={{ static_version }}"></script>
 </body>
 </html>

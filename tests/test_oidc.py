@@ -41,6 +41,11 @@ def test_pkce_enabled_by_default_and_end_to_end_login(load_app, patch_oidc_trans
     )
 
     with TestClient(app_main.app, base_url="http://testserver") as client:
+        # Unauthenticated /api/authz/forward-auth redirects with PKCE S256
+        fwd_anon = client.get("/api/authz/forward-auth", follow_redirects=False)
+        assert fwd_anon.status_code == 302
+        provider.issue_code_from_authorize_url(fwd_anon.headers["location"])
+
         login_resp = client.get("/login", follow_redirects=False)
         assert login_resp.status_code == 302
         location = login_resp.headers["location"]
@@ -66,10 +71,11 @@ def test_pkce_enabled_by_default_and_end_to_end_login(load_app, patch_oidc_trans
         assert embedded_user["email"] == "admin@example.com"
         assert "groups" not in embedded_user
 
-        # /api/authz/forward-auth also sends PKCE S256
+        # Authenticated /api/authz/forward-auth returns 200 OK + X-Auth-User (Traefik/Caddy/Nginx compatible)
         fwd_resp = client.get("/api/authz/forward-auth", follow_redirects=False)
-        assert fwd_resp.status_code == 302
-        provider.issue_code_from_authorize_url(fwd_resp.headers["location"])
+        assert fwd_resp.status_code == 200
+        assert fwd_resp.headers["x-auth-user"] == "admin@example.com"
+        assert fwd_resp.json()["authenticated"] is True
 
         # /settings renders checkbox checked
         settings_page = client.get("/settings")
@@ -135,7 +141,7 @@ def test_login_falls_back_to_id_token_when_userinfo_endpoint_omitted(load_app, p
         code, state = provider.issue_code_from_authorize_url(login_resp.headers["location"])
         auth_resp = client.get(f"/auth?code={code}&state={state}", follow_redirects=False)
         assert auth_resp.status_code == 307
-        assert "Logged in as Test Admin" in client.get("/").text
+        assert "Logged in as </span>Test Admin</span>" in client.get("/").text
 
 
 def test_toggle_pkce_off_via_settings_and_hot_reload_back_on(load_app, patch_oidc_transport):
@@ -334,12 +340,14 @@ def test_bearer_token_routes_accept_oidc_bearer_tokens(load_app, patch_oidc_tran
     with TestClient(app_main.app, base_url="http://testserver") as client:
         # Unauthenticated calls fail with 401
         assert client.get("/api/v1/supported-formats/.pdf").status_code == 401
+        assert client.get("/api/v1/tts-voices").status_code == 401
         assert client.get("/download/zip-batch/nonexistent").status_code == 401
         assert client.post("/download/batch", json={"job_ids": []}).status_code == 401
 
         # With valid OIDC bearer token, routes authenticate and reach business logic
         headers = {"Authorization": f"Bearer {provider.access_token}"}
         assert client.get("/api/v1/supported-formats/.pdf", headers=headers).status_code == 200
+        assert client.get("/api/v1/tts-voices", headers=headers).status_code in (200, 501)
         assert client.get("/download/zip-batch/nonexistent", headers=headers).status_code == 404
         assert client.post("/download/batch", json={"job_ids": []}, headers=headers).status_code == 400
 
@@ -367,3 +375,86 @@ def test_auth_helper_unit_edge_cases():
     compact = compact_session_user({"sub": "1", "preferred_username": "alice", "groups": ["a", "b"]})
     assert compact == {"sub": "1", "name": "alice"}
     assert fit_session_id_token(compact, "x" * 3000) is None
+
+
+def test_settings_test_oidc_endpoint(load_app, patch_oidc_transport):
+    app_main, settings_file = load_app(local_only=False)
+    provider = MockOIDCProvider(require_pkce=True, pkce_methods=["S256"])
+    patch_oidc_transport(provider)
+
+    settings_file.write_text(
+        yaml.safe_dump(
+            {
+                "auth_settings": {
+                    "oidc_client_id": provider.client_id,
+                    "oidc_client_secret": provider.client_secret,
+                    "oidc_server_metadata_url": provider.metadata_url,
+                    "admin_users": ["admin@example.com"],
+                }
+            }
+        ),
+        encoding="utf8",
+    )
+
+    # Non-admin user gets 403
+    with TestClient(app_main.app, base_url="http://testserver") as non_admin:
+        provider.userinfo_payload = {"sub": "u-regular", "email": "user@example.com", "email_verified": True, "name": "User"}
+        login = non_admin.get("/login", follow_redirects=False)
+        code, state = provider.issue_code_from_authorize_url(login.headers["location"])
+        assert non_admin.get(f"/auth?code={code}&state={state}", follow_redirects=False).status_code == 307
+        forbidden = non_admin.post(
+            "/settings/test-oidc",
+            json={"oidc_server_metadata_url": provider.metadata_url},
+            headers={"Origin": "http://testserver"},
+        )
+        assert forbidden.status_code == 403
+
+    # Admin tests valid provider (S256 supported), provider without S256, invalid URL, and 404 URL
+    with TestClient(app_main.app, base_url="http://testserver") as admin:
+        provider.userinfo_payload = {"sub": "u-admin", "email": "admin@example.com", "email_verified": True, "name": "Admin"}
+        login = admin.get("/login", follow_redirects=False)
+        code, state = provider.issue_code_from_authorize_url(login.headers["location"])
+        assert admin.get(f"/auth?code={code}&state={state}", follow_redirects=False).status_code == 307
+
+        # Uses saved metadata URL when body omits it
+        ok_resp = admin.post("/settings/test-oidc", json={}, headers={"Origin": "http://testserver"})
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["ok"] is True
+        assert body["issuer"] == provider.issuer
+        assert body["pkce_s256_supported"] is True
+        assert body["userinfo_endpoint"] == f"{provider.issuer}/userinfo"
+        assert body["end_session_endpoint"] == f"{provider.issuer}/logout"
+
+        # Provider without S256 advertised
+        provider.pkce_methods = []
+        no_pkce = admin.post(
+            "/settings/test-oidc",
+            json={"oidc_server_metadata_url": provider.metadata_url},
+            headers={"Origin": "http://testserver"},
+        )
+        assert no_pkce.status_code == 200
+        assert no_pkce.json()["ok"] is True
+        assert no_pkce.json()["pkce_s256_supported"] is False
+
+        # Rejects non-http(s) and placeholder URLs with 400
+        assert admin.post(
+            "/settings/test-oidc",
+            json={"oidc_server_metadata_url": "file:///etc/passwd"},
+            headers={"Origin": "http://testserver"},
+        ).status_code == 400
+        assert admin.post(
+            "/settings/test-oidc",
+            json={"oidc_server_metadata_url": "https://accounts.example.com/oidc/.well-known/openid-configuration"},
+            headers={"Origin": "http://testserver"},
+        ).status_code == 400
+
+        # Non-200 discovery URL returns {ok: false, error: ...}
+        not_found = admin.post(
+            "/settings/test-oidc",
+            json={"oidc_server_metadata_url": f"{provider.issuer}/missing"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert not_found.status_code == 200
+        assert not_found.json()["ok"] is False
+        assert "404" in not_found.json()["error"]

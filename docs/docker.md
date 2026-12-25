@@ -32,9 +32,42 @@ Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-
 docker compose exec web python -c "import ctranslate2; print(ctranslate2.get_cuda_device_count())"
 ```
 
+### Qwen3-TTS
+
+FileWizard does not contain Qwen3-TTS: its Python package needs a Transformers version that conflicts with Docling, and it wants a GPU. It can use a server with an OpenAI-style speech API instead, e.g. [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/stable/serving/speech_api/):
+
+```bash
+vllm serve Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --omni --port 8091
+```
+
+Then set the address in `config/settings.yml`; the voices appear in the list after a reload:
+
+```yaml
+tts_settings:
+  qwen3:
+    base_url: "http://qwen-tts:8091/v1"  # as reachable from the FileWizard container
+    model: "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+```
+
+If the server wants an API key, pass it as the environment variable `QWEN3_TTS_API_KEY`. The text of the documents is sent to this server, so use one you trust.
+
 ### Unraid
 
 Templates are in [`unraid/`](../unraid): `filewizard.xml` and `filewizard-cuda.xml` (needs the Nvidia Driver plugin).
+
+## Pandoc to PDF
+
+Pandoc makes PDFs with TeX, and TeX documents can read files. File Wizard therefore runs both in a sandbox that needs Landlock, a feature of the Linux kernel (5.13 or newer; Docker from September 2022 or later). Without it, Pandoc → PDF is refused; all other conversions work.
+
+To see whether it is available, run this on the Docker host or in the container:
+
+```sh
+python3 -c "import ctypes, os; r = ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1); print('available' if r > 0 else os.strerror(ctypes.get_errno()))"
+```
+
+- *Operation not supported*: the kernel has Landlock, but it is switched off. Add `landlock` to the kernel's list of security modules: take the output of `cat /sys/kernel/security/lsm` and boot with the parameter `lsm=landlock,<that list>`. LXC containers use the kernel of their host, so this has to be done on the Proxmox server itself.
+- *Function not implemented* or *Operation not permitted*: the kernel or Docker is too old.
+- If everyone who can upload is trusted, set `ALLOW_UNSANDBOXED_TEX=true` instead. Documents can then read the server's files, including its settings and other users' uploads.
 
 ## Upgrading from 0.4
 
@@ -50,7 +83,7 @@ Your existing `docker-compose.yml`, `settings.yml` and mounted folders keep work
 - **Reverse proxy:** 0.5 rejects state-changing requests from other origins. If uploads fail with *403* behind a proxy, forward the original `Host` header, or set `app_public_url` in the settings or `CSRF_TRUSTED_ORIGINS`.
 - **Login (OIDC):** `SECRET_KEY` is optional now (generated and stored in `config/.secret_key`). `allowed_users`/`allowed_domains` in `auth_settings` restrict who may log in; an account whose e-mail the provider marks as unverified (`email_verified: false`) is not treated as an admin.
 - **Image tags:** `latest` (full) and `small` keep their meaning; if you pinned `0.4-latest`, switch to `0.5-latest` or `0.5`. The GPU image is `cuda` (was `0.3-cuda`). The old build targets (`full-final`, `small-final`) are gone: remove the `build:` section, or build with the `VARIANT` argument (see *Building locally*).
-- **Converter versions:** the image is based on Ubuntu 24.04 LTS instead of Debian 13, so some converters are older releases (e.g. LibreOffice 24.2, Pandoc 3.1.3, Tesseract 5.3).
+- **Converter versions:** the image is based on Ubuntu 24.04 LTS instead of Debian 13, so some converters are older releases (e.g. LibreOffice 24.2, Tesseract 5.3).
 
 Going back: set the image to `loredcast/filewizard:0.4-latest`. 0.4 can still read the files and settings written by 0.5.
 

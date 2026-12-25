@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.6.0
+
+Pipelines, PDF tools, audiobooks, transcription of links, previews and a history that works on phones. This version also fixes a security problem: updating is recommended for everyone, and urgent if people you don't fully trust can upload files.
+
+### Updating
+
+`docker compose pull && docker compose up -d` works with your existing compose file, settings and job history; there is nothing to convert. The database gets a few new columns on the first start, which 0.5.4 ignores, so going back is possible.
+
+Please check these points first:
+
+- **You use Pandoc to make PDFs:** this now needs Landlock, a security feature of the Linux kernel (5.13 or newer, and a Docker release from September 2022 or later). It is on in most distributions, but often off on Proxmox hosts with Docker in an LXC container. Without it these conversions are refused with an explanation; LibreOffice and Calibre still make PDFs. [How to check it and switch it on](docs/docker.md#pandoc-to-pdf). `ALLOW_UNSANDBOXED_TEX=true` allows them without Landlock, if you trust everyone who can upload.
+- **People you don't trust could upload files:** replace the secrets after updating. Delete `config/.secret_key` (or change `SECRET_KEY`), and change the OIDC client secret and webhook token. Everyone has to log in again.
+- **You changed the Pandoc command:** give files it uses as absolute paths, such as `--reference-doc=/app/config/reference.docx`. Pandoc no longer downloads images that a document links to; they are left out or stay links.
+- **You use webhooks:** allowed callback URLs now have to match in scheme, host and port, and in whole path segments (`https://n8n.example.com/hook` no longer allows `/hook-other`). Redirects are not followed.
+- **You use the API:** login and API requests are limited per IP address (`RATE_LIMIT_AUTH_PER_MIN`, 30, and `RATE_LIMIT_API_PER_MIN`, 120; `0` turns a limit off). Uploads are refused with `507` when less than `MIN_FREE_DISK_MB` (512) is free. `processed_filepath` is now only the file name, not the path on the server.
+- **You use Kokoro for other languages than English:** your `config/settings.yml` keeps its old command, which ignores the language. Add `--lang {lang}` to `tts_settings.kokoro.command_template`.
+
+### Security
+
+- **Documents converted with Pandoc could read files on the server.** A prepared document (`.rst`, `.org`, `.tex`, `.md`, ...) could copy any file the app can read into the converted file, including its settings, session key and other users' uploads. Pandoc now always runs with `--sandbox`. Pandoc and the TeX engine it uses for PDFs can also open only their own job's files (Landlock), no longer receive the app's environment variables, and can't make requests.
+- **Pandoc 3.9** (was Ubuntu's 3.1.3), from the `pypandoc_binary` package.
+- **Python packages** with published advisories: filelock 4.7.0, pypdf 7.4.2, soupsieve 4.1.6 and, in the full and `cuda` images, transformers 5.27.1.
+- Stricter webhook addresses, request limits and a check for free disk space (see *Updating*).
+
+### Pipelines, PDF tools and previews
+
+- **Pipelines:** the → button in the history uses the result of a task as the input of another one. It also works while the first task is still waiting or running: the next step starts when the file is ready, and can be followed by more steps. Results that are ZIP files are processed file by file.
+- **PDF tools:** merge PDFs and rearrange, rotate or remove their pages in a page editor; split, rotate or compress whole files.
+- **Split text:** divides a long TXT or MD file into a number of files of about the same length, cutting at headings, paragraphs or sentences.
+- **Previews:** results open in the browser: text (which can be corrected and saved), PDF pages, images, audio and video.
+- **Voice samples:** the ▶ button next to the voice plays a short sentence. A voice that is used for the first time is downloaded.
+- API: `POST /api/v1/jobs/{id}/next`, `POST /api/v1/pdf/edit`, `GET /api/v1/tts-voices/sample`, `GET /preview/{id}`, and the tasks `pdf` and `split_text` for chunked uploads.
+
+### Web interface
+
+- **Phones:** the history fits on the screen: file names and tasks take up to two lines, the status is an icon, and next to the download button a ⋮ menu has the preview, the next task and the details. The rows are half as high. Dialogs, the settings page and the line at the bottom fit small screens, too.
+- Tapping a file name shows the details of a task; "Error" shows the whole error message.
+- The buttons to delete and download selected tasks appear once something is selected, and stay in view while scrolling.
+- **Search and filters:** find jobs by file name, status or task, and load older ones with *Load More*. API: `q`, `status`, `task_type`, `offset` and `limit` on `GET /jobs`, with `X-Has-More` in the response.
+- Files dropped on the page offer the same choices as the form: OCR languages, and the model, language and timestamps of a transcription. The last choices are remembered in the browser.
+
+### Text-to-speech
+
+- **Audiobooks:** besides WAV, speech can be saved as MP3 or as an M4B audiobook, with chapter marks, title, author and cover.
+- **EPUB and Markdown:** chapters follow the table of contents of an EPUB or the headings of a Markdown file. Footnotes, page numbers, scripts and code blocks are not read aloud, and formatting characters no longer end up in the speech. PDF files work with every engine, too. In ZIP batches, files without text are skipped.
+- **Skipping:** choose characters that are not read, and chapters by number, range or title (`1-3, 7, Appendix`). Cover, table of contents, copyright page and index are skipped by default.
+- **New engines:** [Phonon](https://github.com/gradium-ai/xn-ptts), a small model that runs on the CPU (in all images), and Qwen3-TTS through a server you run yourself ([docs](docs/docker.md#qwen3-tts)).
+- Long texts show their progress and can be cancelled while they are being spoken.
+- Fixed: the Piper settings (length scale, noise scale, noise W) had no effect with current Piper versions.
+- Fixed: the Kokoro language was ignored. An existing `config/settings.yml` needs a small change (see *Updating*).
+- API: `/api/v1/process` accepts `.md`, `.markdown`, `.epub` and `.pdf` for text-to-speech, and the fields `tts_format`, `skip_characters`, `skip_chapters` and `skip_front_matter`.
+
+### Transcription
+
+- **Links:** transcribe YouTube videos, podcast episodes or feeds (newest episode) and media files from a link, in the browser or with `POST /api/v1/transcribe-url`. Downloads can only reach public addresses, follow the upload size limit, and can be limited in length or turned off (`url_import_settings`). They connect directly, not through an `HTTPS_PROXY`.
+- **Language:** choose the language of a recording instead of having it detected, in the browser or as `language` in the API.
+
+### Login and API
+
+- **API keys:** create and revoke personal keys (`fw_...`) on the settings page for scripts and tools such as n8n. They are sent as `Authorization: Bearer fw_...` or `X-API-Key: fw_...`, stored only as hashes, and stop working when their owner may no longer log in.
+- **Test OIDC Connection** on the settings page checks the address of an identity provider before it is saved.
+- The login page explains what went wrong, for example when OIDC is not set up.
+- Fixed: `/api/authz/forward-auth` answers `200` with `X-Auth-User` for people who are already logged in, instead of sending them to the login again.
+- Fixed: `/api/v1/tts-voices` accepts bearer tokens and API keys.
+- Fixed: download links in webhooks keep the subpath of an installation, and work when `app_public_url` is empty.
+
+### Maintenance
+
+- The job database uses write-ahead logging, so the web app and the worker get in each other's way less. Times in the API are always valid UTC times.
+- Building the images works again: Calibre is downloaded from its own server when GitHub no longer has the pinned release.
+- New packages: `ptts` (Phonon), `yt-dlp` with `deno` (the JavaScript runtime YouTube needs), `markdown-it-py`. The images grow by about 150 MB (uncompressed).
+- `main.py` is split up: database, webhooks and the routes for login, jobs, settings and API keys are now in `filewizard/`. More tests cover them.
+
 ## 0.5.4
 
 ### OIDC & Authentication

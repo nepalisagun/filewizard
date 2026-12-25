@@ -18,7 +18,7 @@ import hashlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Any, Callable, Dict, List, Optional
 import resource
 import fcntl
 import signal
@@ -32,6 +32,7 @@ import zipfile
 import sys
 import re
 import importlib
+import importlib.util
 import collections.abc
 import copy
 import time
@@ -51,6 +52,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from fastapi.templating import Jinja2Templates
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from huey import SqliteHuey, crontab
+from huey import signals as huey_signals
 from pydantic import BaseModel, ConfigDict, field_serializer
 from sqlalchemy import (Column, DateTime, Index, Integer, String, Text,
                         create_engine, delete, event, func, inspect, text)
@@ -74,11 +76,22 @@ from piper import PiperVoice
 import wave
 import io
 import mimetypes
+from filewizard.audiobook import (
+    AUDIO_FORMATS,
+    MAX_WAV_BYTES,
+    SpeechRecorder,
+    ffmetadata,
+    ffmpeg_command,
+    read_wav,
+    write_wav,
+)
 from filewizard.auth import (
     _clean_oidc_url,
     compact_session_user,
     external_url as _external_url,
     fit_session_id_token,
+    hash_api_key,
+    is_api_key_token,
     is_user_admin as _is_user_admin,
     is_user_allowed as _is_user_allowed,
     merge_oidc_user_claims,
@@ -88,21 +101,69 @@ from filewizard.auth import (
     register_oidc_client,
     verified_email as _verified_email,
 )
+from filewizard.db import (
+    ApiKey,
+    Base,
+    FinalizeUploadPayload,
+    Job,
+    JobCreate,
+    JobSchema,
+    JobSelection,
+    JobStatusRequest,
+    PdfEditPayload,
+    SOURCE_TASK,
+    TaskPayload,
+    TranscribeUrlPayload,
+    add_missing_columns,
+    create_engine_and_session,
+    create_job,
+    get_active_api_key_by_hash,
+    get_job,
+    get_jobs,
+    mark_job_as_completed,
+    save_job,
+    touch_api_key_last_used,
+    update_job_status,
+)
+from filewizard.media_fetch import (
+    GuardedProxy,
+    build_download_command,
+    download_environment,
+    explain_failure,
+    find_download,
+    validate_media_url,
+)
+from filewizard.pdf_tools import (
+    MAX_PDF_PAGES,
+    ROTATIONS,
+    compress_command,
+    open_pdf,
+    parse_pages,
+    render_command,
+    resolve_pdf_options,
+    write_pdfs,
+)
+from filewizard.sandbox import is_pandoc, landlock_abi, pandoc_binary, sandbox_pandoc
 from filewizard.security import (
     CSP_EXEMPT_PATHS,
     MAX_UPLOAD_CHUNKS,
+    RateLimiter,
     SAFE_METHODS,
     UPLOAD_ID_RE,
     ZIP_JUNK_RE,
     _OCR_LANG_RE,
     build_csp,
+    check_free_disk_space,
+    client_ip as _client_ip,
     csrf_allowed_hosts as _csrf_allowed_hosts_for,
     ensure_path_is_safe,
     env_flag as _env_flag,
+    env_int as _env_int,
     env_list as _env_list,
     get_file_extension,
     get_file_mime_type,
     host_key as _host_key,
+    is_allowed_callback_url,
     is_csrf_safe as _is_csrf_safe_for,
     resolve_whisper_model,
     safe_basename,
@@ -112,6 +173,7 @@ from filewizard.security import (
     validate_and_build_command,
     validate_file_type,
     validate_tts_model_name,
+    validate_whisper_language,
 )
 from filewizard.settings import (
     EDITABLE_SETTINGS,
@@ -123,6 +185,50 @@ from filewizard.settings import (
     preprocess_settings_for_saving as _preprocess_settings_for_saving,
     validate_settings_payload as _validate_settings_payload_for,
 )
+from filewizard.text_split import TEXT_SPLIT_EXTENSIONS, read_text, resolve_split_parts, split_text
+from filewizard.tts_engines import (
+    list_phonon_voices,
+    list_qwen3_voices,
+    phonon_available,
+    phonon_synthesizer,
+    qwen3_available,
+    qwen3_synthesizer,
+)
+from filewizard.tts_text import (
+    DEFAULT_SKIP_CHARACTERS,
+    MAX_SKIP_CHARACTERS,
+    TTS_EXTENSIONS,
+    clean_for_speech,
+    load_book,
+    parse_skip_chapters,
+    select_chapters,
+    split_for_speech,
+)
+
+from filewizard.webhooks import (
+    WEBHOOK_ATTEMPTS,
+    send_webhook_notification as _send_webhook_notification,
+)
+from filewizard.routes.files import MEDIA_TYPES, TEXT_EXTENSIONS
+from filewizard.routes import (
+    build_api_keys_router,
+    build_auth_router,
+    build_files_router,
+    build_jobs_router,
+    build_settings_router,
+)
+from filewizard.routes.jobs import (
+    FINAL_JOB_STATES,
+    JOB_HISTORY_LIMIT,
+    MAX_CHANGED_JOBS,
+    MAX_SELECTED_JOBS,
+    PRECOMPRESSED_SUFFIXES,
+    content_disposition as _content_disposition,
+    delete_job_files as _delete_job_files_in,
+    delete_jobs_and_files as _delete_jobs_and_files_in,
+    parse_timestamp as _parse_timestamp,
+    zip_files_response as _zip_files_response,
+)
 
 load_dotenv()
 
@@ -132,31 +238,23 @@ os.environ.setdefault("shell_escape", "f")
 
 # --- Optional Dependency Handling for Piper TTS ---
 try:
-    from piper.synthesis import SynthesisConfig
-    # download helpers: some piper versions export download_voice, others expose ensure_voice_exists/find_voice
-    try:
-        # prefer the more explicit helpers if present
-        from piper.download import get_voices, ensure_voice_exists, find_voice, VoiceNotFoundError
-    except Exception:
-        # fall back to older API if available
-        try:
-            from piper.download import get_voices, download_voice, VoiceNotFoundError
-            ensure_voice_exists = None
-            find_voice = None
-        except Exception:
-            # partial import failed -> treat as piper-not-installed for download helpers
-            get_voices = None
-            download_voice = None
-            ensure_voice_exists = None
-            find_voice = None
-            VoiceNotFoundError = None
+    from piper import SynthesisConfig
 except ImportError:
     SynthesisConfig = None
-    get_voices = None
-    download_voice = None
+
+try:
+    # Download helpers of older Piper versions: some export download_voice, others
+    # ensure_voice_exists/find_voice. Current ones have neither; the CLI is used instead.
+    from piper.download import get_voices, ensure_voice_exists, find_voice, VoiceNotFoundError
+except ImportError:
     ensure_voice_exists = None
     find_voice = None
-    VoiceNotFoundError = None
+    try:
+        from piper.download import get_voices, download_voice, VoiceNotFoundError
+    except ImportError:
+        get_voices = None
+        download_voice = None
+        VoiceNotFoundError = None
 
 
 # Instantiate OAuth object (was referenced in code)
@@ -404,7 +502,7 @@ def _compute_unavailable_tools(conversion_tools: dict) -> Dict[str, str]:
         except ValueError:
             parts = []
         executable = parts[0] if parts else ""
-        if not executable or shutil.which(executable) is None:
+        if not executable or shutil.which(pandoc_binary(executable)) is None:
             missing[tool_id] = executable or "(no command)"
         elif tool_id == "mozjpeg" and shutil.which("vips") is None:
             missing[tool_id] = "vips"
@@ -450,8 +548,16 @@ def load_app_config():
         "transcription_settings": {"whisper": {"allowed_models": ["tiny", "base", "small"], "compute_type": "int8", "device": "cpu"}},
         "tts_settings": {
             "piper": {"model_dir": str(PATHS.TTS_MODELS_DIR), "use_cuda": False, "synthesis_config": {"length_scale": 1.0, "noise_scale": 0.667, "noise_w": 0.8}},
-            "kokoro": {"model_dir": str(PATHS.KOKORO_TTS_MODELS_DIR), "command_template": "kokoro-tts {input} {output} --model {model_path} --voices {voices_path} --lang {lang} --voice {model_name}"}
+            "kokoro": {"model_dir": str(PATHS.KOKORO_TTS_MODELS_DIR), "command_template": "kokoro-tts {input} {output} --model {model_path} --voices {voices_path} --lang {lang} --voice {model_name}"},
+            "phonon": {"models": {"en": ""}},
+            "qwen3": {
+                "base_url": "", "model": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "timeout": 600,
+                "languages": ["English", "German", "French", "Spanish", "Italian", "Portuguese", "Russian", "Chinese", "Japanese", "Korean"],
+                "speakers": ["vivian", "serena", "uncle_fu", "dylan", "eric", "ryan", "aiden", "ono_anna", "sohee"],
+            },
+            "skip_characters": DEFAULT_SKIP_CHARACTERS,
         },
+        "url_import_settings": {"enabled": True, "max_duration_minutes": 360, "timeout": 3600},
         "conversion_tools": {},
         "ocr_settings": {"ocrmypdf": {"language": "eng"}},
         "auth_settings": {"oidc_client_id": "", "oidc_client_secret": "", "oidc_server_metadata_url": "", "oidc_pkce": True, "admin_users": []},
@@ -525,49 +631,8 @@ def load_app_config():
 # --------------------------------------------------------------------------------
 # --- 2. DATABASE & Schemas
 # --------------------------------------------------------------------------------
-engine = create_engine(
-    PATHS.DATABASE_URL,
-    connect_args={"check_same_thread": False, "timeout": 30},
-    poolclass=NullPool,
-)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+engine, SessionLocal = create_engine_and_session(PATHS.DATABASE_URL)
 
-@event.listens_for(engine, "connect")
-def _set_sqlite_pragmas(dbapi_connection, connection_record):
-    c = dbapi_connection.cursor()
-    try:
-        c.execute("PRAGMA journal_mode=WAL;")
-        c.execute("PRAGMA synchronous=NORMAL;")
-    finally:
-        c.close()
-
-class Job(Base):
-    __tablename__ = "jobs"
-    id = Column(String, primary_key=True, index=True)
-    user_id = Column(String, index=True, nullable=True)
-    parent_job_id = Column(String, index=True, nullable=True)
-    task_type = Column(String, index=True)
-    status = Column(String, default="pending")
-    progress = Column(Integer, default=0)
-    original_filename = Column(String)
-    input_filepath = Column(String)
-    input_filesize = Column(Integer, nullable=True)
-    processed_filepath = Column(String, nullable=True)
-    output_filesize = Column(Integer, nullable=True)
-    result_preview = Column(Text, nullable=True)
-    error_message = Column(Text, nullable=True)
-    callback_url = Column(String, nullable=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
-    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
-
-    __table_args__ = (
-        # The job history (newest first) and its incremental polling (changed since ...).
-        Index("ix_jobs_user_created", "user_id", "created_at"),
-        Index("ix_jobs_user_updated", "user_id", "updated_at"),
-        # Downloads look up the job that owns a file.
-        Index("ix_jobs_processed_filepath", "processed_filepath"),
-    )
 
 def get_db():
     db = SessionLocal()
@@ -576,183 +641,12 @@ def get_db():
     finally:
         db.close()
 
-class JobCreate(BaseModel):
-    id: str
-    user_id: str | None = None
-    parent_job_id: str | None = None
-    task_type: str
-    original_filename: str
-    input_filepath: str
-    input_filesize: int | None = None
-    callback_url: str | None = None
-    processed_filepath: str | None = None
-
-class JobSchema(BaseModel):
-    id: str
-    parent_job_id: str | None = None
-    task_type: str
-    status: str
-    progress: int
-    original_filename: str
-    input_filesize: int | None = None
-    output_filesize: int | None = None
-    processed_filepath: str | None = None
-    result_preview: str | None = None
-    error_message: str | None = None
-    created_at: datetime
-    updated_at: datetime
-    model_config = ConfigDict(from_attributes=True)
-    @field_serializer('created_at', 'updated_at')
-    def serialize_dt(self, dt: datetime, _info):
-        return dt.isoformat() + "Z"
-
-class FinalizeUploadPayload(BaseModel):
-    upload_id: str
-    original_filename: str
-    total_chunks: int
-    task_type: str
-    model_size: str = ""
-    model_name: str = ""
-    output_format: str = ""
-    generate_timestamps: bool = False
-    ocr_language: str = ""  # e.g. "eng" or "eng+spa"; defaults to ocr_settings.ocrmypdf.language
-    callback_url: Optional[str] = None # For API chunked uploads
-
-class JobSelection(BaseModel):
-    job_ids: List[str]
-
 
 # --------------------------------------------------------------------------------
 # --- 3. CRUD OPERATIONS & WEBHOOKS
 # --------------------------------------------------------------------------------
-
-
-
-
-
-def get_job(db: Session, job_id: str):
-    # return db.query(Job).filter(Job.id == job_id).first()
-    return  db.query(Job).filter(Job.id == job_id).first()
-
-def get_jobs(db: Session, user_id: str | None = None, skip: int = 0, limit: int | None = 100):
-    query = db.query(Job)
-    if user_id:
-        query = query.filter(Job.user_id == user_id)
-    query = query.order_by(Job.created_at.desc()).offset(skip)
-    return (query.limit(limit) if limit else query).all()
-
-
-def create_job(db: Session, job: JobCreate):
-    db_job = Job(**job.model_dump())
-    db.add(db_job)
-    db.commit()
-    db.refresh(db_job)
-    return db_job
-
-def update_job_status(db: Session, job_id: str, status: str, progress: int = None, error: str = None):
-    # End the current transaction so the committed row is read (e.g. a cancellation by the web process).
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-    db_job = get_job(db, job_id)
-    if db_job:
-        if db_job.status == "cancelled" and status != "cancelled":
-            # A cancelled job stays cancelled even if its task later finishes or fails.
-            return db_job
-        db_job.status = status
-        if progress is not None:
-            db_job.progress = progress
-        if error:
-            db_job.error_message = error
-
-        db.commit()
-    return db_job
-
-def mark_job_as_completed(db: Session, job_id: str, output_filepath_str: str | None = None, preview: str | None = None):
-    db_job = get_job(db, job_id)
-    if db_job and db_job.status != 'cancelled':
-        if preview:
-            db_job.result_preview = preview.strip()[:2000]
-        if output_filepath_str:
-            try:
-                output_path = Path(output_filepath_str)
-                if output_path.exists():
-                    db_job.output_filesize = output_path.stat().st_size
-            except Exception:
-                logger.exception(f"Could not stat output file {output_filepath_str} for job {job_id}")
-
-        update_job_status(db, job_id, "completed", progress=100)
-    return db_job
-
-WEBHOOK_ATTEMPTS = 3
-
-
 def send_webhook_notification(job_id: str, app_config: Dict[str, Any], base_url: str):
-    """
-    Sends a notification to the callback URL if one is configured for the job. Connection errors,
-    5xx and 429 responses are retried (3 attempts in total, 2 s and 4 s apart).
-    """
-    webhook_config = app_config.get("webhook_settings", {})
-    if not webhook_config.get("enabled", False):
-        return
-
-    db = SessionLocal()
-    try:
-        job = get_job(db, job_id)
-        if not job or not job.callback_url:
-            return
-
-        download_url = None
-        if job.status == "completed" and job.processed_filepath:
-            filename = Path(job.processed_filepath).name
-            public_url = app_config.get("app_settings", {}).get("app_public_url", base_url)
-            if not public_url:
-                logger.warning(f"app_public_url is not set. Cannot generate a full download URL for job {job_id}.")
-                download_url = f"/download/{filename}" # Relative URL as fallback
-            else:
-                download_url = urljoin(public_url, f"/download/{filename}")
-
-        callback_url = job.callback_url
-        payload = {
-            "job_id": job.id,
-            "status": job.status,
-            "original_filename": job.original_filename,
-            "download_url": download_url,
-            "error_message": job.error_message,
-            "created_at": job.created_at.isoformat() + "Z",
-            "updated_at": job.updated_at.isoformat() + "Z",
-        }
-    except Exception as e:
-        logger.exception(f"An unexpected error occurred in send_webhook_notification for job {job_id}: {e}")
-        return
-    finally:
-        db.close()  # not held open while the callback (and its retries) run
-
-    headers = {"Content-Type": "application/json", "User-Agent": "FileProcessor-Webhook/1.0"}
-    token = webhook_config.get("callback_bearer_token")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    for attempt in range(1, WEBHOOK_ATTEMPTS + 1):
-        try:
-            with httpx.Client() as client:
-                response = client.post(callback_url, json=payload, headers=headers, timeout=15)
-            if response.is_success:
-                logger.info(f"Sent webhook notification for job {job_id} to {callback_url} (Status: {response.status_code})")
-                return
-            problem = f"non-2xx response {response.status_code}"
-            retryable = response.status_code >= 500 or response.status_code == 429
-        except httpx.RequestError as e:
-            problem, retryable = f"request error: {e}", True
-        except Exception as e:
-            logger.exception(f"An unexpected error occurred sending the webhook for job {job_id}: {e}")
-            return
-        if not retryable or attempt == WEBHOOK_ATTEMPTS:
-            logger.error(f"Webhook for job {job_id} to {callback_url} failed after {attempt} attempt(s): {problem}")
-            return
-        logger.warning(f"Webhook for job {job_id} to {callback_url} failed ({problem}); retrying.")
-        time.sleep(2 ** attempt)
+    return _send_webhook_notification(job_id, app_config, base_url, SessionLocal)
 
 
 # --------------------------------------------------------------------------------
@@ -917,7 +811,7 @@ def get_piper_voice(model_name: str, tts_settings: dict | None) -> "PiperVoice":
                     importlib.invalidate_caches()
                     piper_mod = importlib.import_module("piper")
                     from piper import PiperVoice as _PiperVoice  # noqa: F401
-                    from piper.synthesis import SynthesisConfig as _SynthesisConfig  # noqa: F401
+                    from piper import SynthesisConfig as _SynthesisConfig  # noqa: F401
                     globals().update({"PiperVoice": _PiperVoice, "SynthesisConfig": _SynthesisConfig})
                     logger.info("Successfully re-imported piper after CLI download.")
                 except Exception:
@@ -1324,7 +1218,7 @@ PIPER_VOICES_JSON_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/mai
 TTS_VOICES_CACHE_FILE = PATHS.DATA_DIR / "tts_voices.json"
 TTS_VOICES_TTL_SECONDS = 24 * 3600
 TTS_VOICES_RETRY_SECONDS = 300  # after an incomplete listing (offline, Kokoro models still downloading, ...)
-_tts_voices_memo: Optional[tuple] = None  # (expires_at, voices)
+_tts_voices_memo: Optional[tuple] = None  # (expires_at, voices, cache key)
 _tts_voices_lock = threading.Lock()
 
 
@@ -1334,7 +1228,22 @@ def installed_tts_engines() -> List[str]:
         engines.append("piper")
     if shutil.which("kokoro-tts"):
         engines.append("kokoro")
+    if phonon_available():
+        engines.append("phonon")
+    if qwen3_available(_tts_engine_settings("qwen3")):
+        engines.append("qwen3")
     return engines
+
+
+def _tts_engine_settings(engine_name: str) -> dict:
+    settings = APP_CONFIG.get("tts_settings", {}).get(engine_name)
+    return settings if isinstance(settings, dict) else {}
+
+
+def _tts_voices_cache_key() -> list:
+    """The cached voice list is rebuilt when the engines or the settings that shape the list change."""
+    qwen3 = _tts_engine_settings("qwen3")
+    return [installed_tts_engines(), _tts_engine_settings("phonon"), [qwen3.get("languages"), qwen3.get("speakers")]]
 
 
 def _piper_model_dir() -> Path:
@@ -1400,13 +1309,19 @@ def _collect_tts_voices() -> tuple:
             for voice in kokoro_voices:
                 voices.append({"id": f"kokoro/{lang}/{voice}", "name": f"Kokoro ({lang}): {voice}",
                                "language": {"name": f"Kokoro: {lang}"}, "local": True})
+    if phonon_available():
+        phonon_voices, phonon_complete = list_phonon_voices(_tts_engine_settings("phonon"))
+        voices += phonon_voices
+        complete = complete and phonon_complete
+    if qwen3_available(_tts_engine_settings("qwen3")):
+        voices += list_qwen3_voices(_tts_engine_settings("qwen3"))
     return sorted(voices, key=lambda v: v["name"]), complete
 
 
-def _read_tts_voices_cache(engines: List[str]) -> Optional[tuple]:
+def _read_tts_voices_cache(key: list) -> Optional[tuple]:
     try:
         data = json.loads(TTS_VOICES_CACHE_FILE.read_text(encoding="utf8"))
-        if data.get("engines") == engines and float(data["expires"]) > time.time() and isinstance(data["voices"], list):
+        if data.get("key") == key and float(data["expires"]) > time.time() and isinstance(data["voices"], list):
             return float(data["expires"]), data["voices"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
@@ -1420,20 +1335,20 @@ def available_tts_voices() -> List[dict]:
     listing was incomplete. Blocking; call it from a thread.
     """
     global _tts_voices_memo
+    key = json.loads(json.dumps(_tts_voices_cache_key(), default=str))  # as it is read back from the file
     memo = _tts_voices_memo
-    if memo and memo[0] > time.time():
+    if memo and memo[2] == key and memo[0] > time.time():
         return memo[1]
     with _tts_voices_lock:
         memo = _tts_voices_memo
-        if memo and memo[0] > time.time():
+        if memo and memo[2] == key and memo[0] > time.time():
             return memo[1]
-        engines = installed_tts_engines()
-        cached = _read_tts_voices_cache(engines)
+        cached = _read_tts_voices_cache(key)
         if cached is None:
             with open(PATHS.DATA_DIR / ".tts_voices.lock", "w") as lock_file:
                 # One process lists the voices; the others wait for its result instead of repeating the work.
                 fcntl.flock(lock_file, fcntl.LOCK_EX)
-                cached = _read_tts_voices_cache(engines)
+                cached = _read_tts_voices_cache(key)
                 if cached is None:
                     try:
                         voices, complete = _collect_tts_voices()
@@ -1443,12 +1358,12 @@ def available_tts_voices() -> List[dict]:
                     expires = time.time() + (TTS_VOICES_TTL_SECONDS if complete and voices else TTS_VOICES_RETRY_SECONDS)
                     tmp_file = TTS_VOICES_CACHE_FILE.with_name(f"{TTS_VOICES_CACHE_FILE.name}.tmp-{os.getpid()}")
                     try:
-                        tmp_file.write_text(json.dumps({"engines": engines, "expires": expires, "voices": voices}), encoding="utf8")
+                        tmp_file.write_text(json.dumps({"key": key, "expires": expires, "voices": voices}), encoding="utf8")
                         tmp_file.replace(TTS_VOICES_CACHE_FILE)
                     except OSError as e:
                         logger.warning(f"Could not cache the TTS voice list: {e}")
                     cached = (expires, voices)
-        _tts_voices_memo = cached
+        _tts_voices_memo = (*cached, key)
         return cached[1]
 
 
@@ -1456,6 +1371,7 @@ def run_command(
     argv: List[str],
     timeout: int = 300,
     cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     """
     Executes a command with resource limits and a timeout. Output goes to temp files, not
@@ -1467,7 +1383,7 @@ def run_command(
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         try:
             proc = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, cwd=cwd,
+                argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, cwd=cwd, env=env,
                 preexec_fn=_limit_resources_preexec, start_new_session=True,
             )
         except FileNotFoundError:
@@ -1493,6 +1409,63 @@ def run_command(
     logger.debug("Command completed successfully: %s", printable)
     return subprocess.CompletedProcess(args=argv, returncode=returncode, stdout=stdout, stderr=stderr)
 
+class CommandFailed(Exception):
+    """A child process ended with an error; `output` is the end of what it wrote to stdout and stderr."""
+
+    def __init__(self, message: str, output: str):
+        super().__init__(message)
+        self.output = output
+
+
+def run_cancellable_command(
+    db: Session,
+    job_id: str,
+    command: List[str],
+    timeout: float,
+    label: str = "Conversion",
+    env: Optional[dict] = None,
+    cwd: Optional[Path] = None,
+    max_file_bytes: int = 0,
+) -> subprocess.CompletedProcess:
+    """
+    Runs a program for a job and polls the database for cancellation. Raises an exception on
+    failure, timeout and cancellation, after killing the whole process group. `max_file_bytes`
+    limits the size of every file the program writes.
+    """
+    output_snippet = 4000
+
+    def limit_resources():
+        _limit_resources_preexec()
+        if max_file_bytes:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (max_file_bytes, max_file_bytes))
+
+    logger.debug("Launching subprocess: %s", " ".join(shlex.quote(c) for c in command))
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, env=env, cwd=cwd,
+                                preexec_fn=limit_resources, start_new_session=True)
+        start = time.monotonic()
+        while True:
+            try:
+                ret = proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                ret = None
+            if ret is not None:
+                out, err = _read_tail(out_f, output_snippet), _read_tail(err_f, output_snippet)
+                if ret != 0:
+                    raise CommandFailed(f"{label} command failed (rc={ret}): {err}", f"{out}\n{err}")
+                return subprocess.CompletedProcess(args=command, returncode=ret, stdout=out, stderr=err)
+
+            job_status = _current_job_status(db, job_id)
+            if job_status in (None, "cancelled"):
+                logger.info("Job %s was %s; terminating its process.", job_id, job_status or "deleted")
+                _kill_process_tree(proc)
+                raise Exception(f"{label} cancelled")
+            if timeout and time.monotonic() - start > timeout:
+                logger.warning("%s command timed out after %ss; terminating.", label, timeout)
+                _kill_process_tree(proc)
+                raise Exception(f"{label} command timed out after {timeout:g}s")
+
+
 class SrtFormatter:
     def __init__(self):
         self.segment_count = 0
@@ -1511,8 +1484,49 @@ class SrtFormatter:
         return f"{self.segment_count}\n{start_time} --> {end_time}\n{segment.text.strip()}\n\n"
 
 # --- TASK RUNNERS ---
+WHISPER_LANGUAGES = (
+    ("", "Auto-detect"),
+    ("en", "English (en)"),
+    ("es", "Spanish (es)"),
+    ("fr", "French (fr)"),
+    ("de", "German (de)"),
+    ("it", "Italian (it)"),
+    ("pt", "Portuguese (pt)"),
+    ("nl", "Dutch (nl)"),
+    ("pl", "Polish (pl)"),
+    ("ru", "Russian (ru)"),
+    ("uk", "Ukrainian (uk)"),
+    ("tr", "Turkish (tr)"),
+    ("ar", "Arabic (ar)"),
+    ("hi", "Hindi (hi)"),
+    ("ja", "Japanese (ja)"),
+    ("ko", "Korean (ko)"),
+    ("zh", "Chinese (zh)"),
+    ("sv", "Swedish (sv)"),
+    ("no", "Norwegian (no)"),
+    ("da", "Danish (da)"),
+    ("fi", "Finnish (fi)"),
+    ("cs", "Czech (cs)"),
+    ("el", "Greek (el)"),
+    ("he", "Hebrew (he)"),
+    ("vi", "Vietnamese (vi)"),
+    ("th", "Thai (th)"),
+    ("id", "Indonesian (id)"),
+)
+
+
 @huey.task()
-def run_transcription_task(job_id: str, input_path_str: str, output_path_str: str, model_size: str, whisper_settings: dict, app_config: dict, base_url: str, generate_timestamps: bool = False):
+def run_transcription_task(
+    job_id: str,
+    input_path_str: str,
+    output_path_str: str,
+    model_size: str,
+    whisper_settings: dict,
+    app_config: dict,
+    base_url: str,
+    generate_timestamps: bool = False,
+    language: Optional[str] = None,
+):
     db = SessionLocal()
     input_path = Path(input_path_str)
     output_path = Path(output_path_str)
@@ -1531,13 +1545,21 @@ def run_transcription_task(job_id: str, input_path_str: str, output_path_str: st
         allowed_models = whisper_settings.get("allowed_models")
         if allowed_models is not None and model_size not in allowed_models:
             raise ValueError(f"Whisper model '{model_size}' is not in allowed_models.")
+        validated_language = validate_whisper_language(language)
 
         update_job_status(db, job_id, "processing", progress=0)
 
         model = get_whisper_model(model_size, whisper_settings)
-        logger.info(f"Starting transcription for job {job_id} with model '{model_size}'")
+        logger.info(
+            "Starting transcription for job %s with model '%s' (language=%s)",
+            job_id,
+            model_size,
+            validated_language or "auto",
+        )
         
         transcribe_args = {"beam_size": 5}
+        if validated_language:
+            transcribe_args["language"] = validated_language
         # For SRT format, we need segment timestamps which are generated by default
         # The 'word_timestamps' parameter is for even more granular word-level timestamps
         # which are not needed for basic SRT format
@@ -1632,10 +1654,163 @@ def run_transcription_task(job_id: str, input_path_str: str, output_path_str: st
         send_webhook_notification(job_id, app_config, base_url)
 
 
-@huey.task()
-def run_tts_task(job_id: str, input_path_str: str, output_path_str: str, model_name: str, tts_settings: dict, app_config: dict, base_url: str):
+def finish_task(job_id: str, app_config: dict, base_url: str):
+    """Last step of a task: updates the batch the job belongs to and sends the webhook."""
     db = SessionLocal()
-    input_path = Path(input_path_str)
+    try:
+        job = get_job(db, job_id)
+        parent_job_id = job.parent_job_id if job else None
+    finally:
+        db.close()
+    if parent_job_id:
+        _update_parent_zip_job_progress(parent_job_id)
+    send_webhook_notification(job_id, app_config, base_url)
+
+
+def _fetch_media(job_id: str, url: str, download_dir: Path, app_config: dict, output_suffix: str) -> Optional[tuple]:
+    """
+    Downloads the audio behind a link and turns the job into one for an uploaded file with the
+    title of the recording. Returns (input path, output path), or None if there is nothing to do.
+    """
+    settings = app_config.get("url_import_settings", {})
+    max_bytes = int(app_config.get("app_settings", {}).get("max_file_size_bytes", 100 * 1024 * 1024))
+    db = SessionLocal()
+    try:
+        job = get_job(db, job_id)
+        if not job or job.status == "cancelled":
+            return None
+        update_job_status(db, job_id, "processing", progress=0)
+        validate_media_url(url)
+        download_dir.mkdir(parents=True, exist_ok=True)
+        with GuardedProxy() as proxy:
+            command = build_download_command(url, download_dir, proxy.url, max_bytes, float(settings.get("max_duration_minutes") or 0))
+            try:
+                output = run_cancellable_command(
+                    db, job_id, command, timeout=float(settings.get("timeout") or 3600), label="Download",
+                    env=download_environment(download_dir), cwd=download_dir, max_file_bytes=max_bytes,
+                ).stdout
+            except CommandFailed as e:
+                raise ValueError(explain_failure(e.output)) from e
+        media_path, title = find_download(download_dir)
+        if media_path is None:
+            raise ValueError(explain_failure(output))
+        if _current_job_status(db, job_id) in (None, "cancelled"):
+            return None
+
+        file_name = f"{title or 'recording'}{media_path.suffix}"
+        output_path = PATHS.PROCESSED_DIR / f"{Path(safe_basename(file_name)).stem}_{job_id}{output_suffix}"
+        job = get_job(db, job_id)
+        job.original_filename = file_name
+        job.input_filepath = str(media_path)
+        job.input_filesize = media_path.stat().st_size
+        job.processed_filepath = str(output_path)
+        db.commit()
+        return media_path, output_path
+    except Exception as e:
+        logger.exception(f"Could not fetch the audio for job {job_id}")
+        update_job_status(db, job_id, "failed", error=f"Could not fetch the audio: {e}")
+        return None
+    finally:
+        db.close()
+
+
+@huey.task()
+def run_url_transcription_task(job_id: str, url: str, model_size: str, whisper_settings: dict, app_config: dict, base_url: str, generate_timestamps: bool = False,
+                               language: Optional[str] = None):
+    """Downloads the audio behind a link (see filewizard/media_fetch.py) and transcribes it."""
+    download_dir = PATHS.CHUNK_TMP_DIR / f"url_{job_id}"
+    try:
+        fetched = _fetch_media(job_id, url, download_dir, app_config, ".srt" if generate_timestamps else ".txt")
+        if fetched:
+            # Also reports the result, like the transcription of an uploaded file.
+            run_transcription_task.call_local(job_id, str(fetched[0]), str(fetched[1]), model_size, whisper_settings,
+                                              app_config, base_url, generate_timestamps=generate_timestamps, language=language)
+        else:
+            finish_task(job_id, app_config, base_url)
+    finally:
+        shutil.rmtree(download_dir, ignore_errors=True)
+
+
+# Characters per call of a speech engine. Kokoro loads its model for every call, so it gets more at once.
+TTS_CHUNK_CHARS = 500
+KOKORO_CHUNK_CHARS = 4000
+
+
+def _piper_synthesizer(voice_name: str, settings: dict):
+    voice = get_piper_voice(voice_name, settings)
+    synthesis_config = None
+    params = settings.get("synthesis_config")
+    if SynthesisConfig and isinstance(params, dict):
+        # The settings keep the name "noise_w" that older Piper versions used.
+        values = {"length_scale": params.get("length_scale"), "noise_scale": params.get("noise_scale"),
+                  "noise_w_scale": params.get("noise_w_scale", params.get("noise_w"))}
+        synthesis_config = SynthesisConfig(**{key: float(value) for key, value in values.items() if value is not None})
+
+    def synthesize(text: str) -> tuple:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(voice.config.sample_rate)
+            voice.synthesize_wav(text, wav_file, synthesis_config)
+        buffer.seek(0)
+        return read_wav(buffer)
+
+    return synthesize
+
+
+def _kokoro_synthesizer(lang: str, voice_name: str, settings: dict, run: Callable, work_dir: Path):
+    command_template = settings.get("command_template")
+    if not command_template:
+        raise ValueError("Kokoro TTS command_template is not defined in settings.")
+    text_path, wav_path = work_dir / "text.txt", work_dir / "speech.wav"
+    command = validate_and_build_command(command_template, {
+        "input": str(text_path), "output": str(wav_path), "lang": lang, "model_name": voice_name,
+        "model_path": str(PATHS.KOKORO_MODEL_FILE), "voices_path": str(PATHS.KOKORO_VOICES_FILE),
+    })
+
+    def synthesize(text: str) -> tuple:
+        text_path.write_text(text, encoding="utf-8")
+        wav_path.unlink(missing_ok=True)
+        run(command, float(settings.get("timeout") or 300))
+        if not wav_path.exists():
+            raise FileNotFoundError("Kokoro TTS command did not produce an output file.")
+        return read_wav(str(wav_path))
+
+    return synthesize
+
+
+def make_synthesizer(model_name: str, tts_settings: dict, work_dir: Path, run: Callable) -> Callable:
+    """
+    Returns a function that speaks a text as (sample rate, 16-bit mono PCM). `run(command, timeout)`
+    runs the engines that are separate programs.
+    """
+    engine_name, _, voice_name = model_name.partition("/")
+    if not voice_name:
+        engine_name, voice_name = "piper", model_name
+    settings = tts_settings.get(engine_name) or {}
+    if engine_name == "piper":
+        return _piper_synthesizer(voice_name, settings)
+    lang, voice_name = voice_name.split("/", 1)
+    if engine_name == "kokoro":
+        return _kokoro_synthesizer(lang, voice_name, settings, run, work_dir)
+    if engine_name == "phonon":
+        return phonon_synthesizer(lang, voice_name, settings)
+    return qwen3_synthesizer(lang, voice_name, settings)
+
+
+@huey.task()
+def run_tts_task(job_id: str, input_path_str: str, output_path_str: str, model_name: str, tts_settings: dict, app_config: dict, base_url: str, options: Optional[dict] = None):
+    """
+    Reads a text, Markdown, EPUB or PDF file aloud. The text is synthesized in pieces, which gives
+    progress, lets a cancellation take effect and marks the chapters; the suffix of the output
+    path selects the format.
+    """
+    options = options or {}
+    db = SessionLocal()
+    input_path, output_path = Path(input_path_str), Path(output_path_str)
+    tmp_output = output_path.with_name(f"{output_path.stem}.tmp-{uuid.uuid4().hex}{output_path.suffix}")
+    work_dir = PATHS.PROCESSED_DIR / f".tmp-{job_id}"
     try:
         job = get_job(db, job_id)
         if not job or job.status == 'cancelled':
@@ -1644,88 +1819,84 @@ def run_tts_task(job_id: str, input_path_str: str, output_path_str: str, model_n
         validate_tts_model_name(model_name)
         update_job_status(db, job_id, "processing")
 
-        engine, actual_model_name = "piper", model_name
-        if '/' in model_name:
-            parts = model_name.split('/', 1)
-            engine = parts[0]
-            actual_model_name = parts[1]
+        book = load_book(input_path)
+        chapters = select_chapters(book, options.get("skip_chapters"), options.get("skip_front_matter", True))
+        engine_name, _, voice_name = model_name.partition("/")
+        if not voice_name:
+            engine_name, voice_name = "piper", model_name
+        chunk_chars = KOKORO_CHUNK_CHARS if engine_name == "kokoro" else TTS_CHUNK_CHARS
+        skip_characters = options.get("skip_characters", DEFAULT_SKIP_CHARACTERS)
+        script = [(chapter.title, split_for_speech(clean_for_speech(chapter.text, skip_characters), chunk_chars)) for chapter in chapters]
+        script = [(title, chunks) for title, chunks in script if chunks]
+        total_chars = sum(len(chunk) for _title, chunks in script for chunk in chunks)
+        if not total_chars:
+            raise ValueError("No readable text is left after applying the skip options.")
 
+        logger.info(f"Starting TTS for job {job_id} with '{model_name}': {len(script)} chapters, {total_chars} characters")
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True)
+        synthesize = make_synthesizer(model_name, tts_settings, work_dir,
+                                      lambda command, timeout: run_cancellable_command(db, job_id, command, timeout=timeout, label="Kokoro TTS"))
 
-        logger.info(f"Starting TTS for job {job_id} using engine '{engine}' with model '{actual_model_name}'")
-        out_path = Path(output_path_str)
-        tmp_out = out_path.with_name(f"{out_path.stem}.tmp-{uuid.uuid4().hex}{out_path.suffix}")
+        done_chars, last_check = 0, time.monotonic()
+        with SpeechRecorder(work_dir / "speech.pcm") as recorder:
+            for title, chunks in script:
+                recorder.start_chapter(title)
+                for chunk in chunks:
+                    recorder.add(*synthesize(chunk))
+                    done_chars += len(chunk)
+                    if output_path.suffix == ".wav" and recorder.samples * 2 > MAX_WAV_BYTES:
+                        raise ValueError("The recording is too long for a WAV file (4 GB); choose MP3 or M4B instead.")
+                    if time.monotonic() - last_check > 1:
+                        last_check = time.monotonic()
+                        if _current_job_status(db, job_id) in (None, "cancelled"):
+                            logger.info(f"Job {job_id} was cancelled or deleted during speech synthesis. Stopping.")
+                            return
+                        update_job_status(db, job_id, "processing", progress=min(95, 95 * done_chars // total_chars))
+        if not recorder.samples:
+            raise ValueError("The speech engine returned no audio.")
 
-        if engine == "piper":
-            piper_settings = tts_settings.get("piper", {})
-            voice = get_piper_voice(actual_model_name, piper_settings)
-
-            with open(input_path, 'r', encoding='utf-8') as f:
-                text_to_speak = f.read()
-
-            synthesis_params = piper_settings.get("synthesis_config", {})
-            synthesis_config = SynthesisConfig(**synthesis_params) if SynthesisConfig else None
-
-            with wave.open(str(tmp_out), "wb") as wav_file:
-                wav_file.setnchannels(1)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(voice.config.sample_rate)
-                voice.synthesize_wav(text_to_speak, wav_file, synthesis_config)
-
-        elif engine == "kokoro":
-            kokoro_settings = tts_settings.get("kokoro", {})
-            command_template_str = kokoro_settings.get("command_template")
-            if not command_template_str:
-                raise ValueError("Kokoro TTS command_template is not defined in settings.")
-
-            try:
-                lang, voice_name = actual_model_name.split('/', 1)
-            except ValueError:
-                raise ValueError(f"Invalid Kokoro model format. Expected 'lang/voice', but got '{actual_model_name}'.")
-
-            mapping = {
-                "input": str(input_path),
-                "output": str(tmp_out),
-                "lang": lang,
-                "model_name": voice_name,
-                "model_path": str(PATHS.KOKORO_MODEL_FILE),
-                "voices_path": str(PATHS.KOKORO_VOICES_FILE),
-            }
-
-            command = validate_and_build_command(command_template_str, mapping)
-            logger.info(f"Executing Kokoro TTS command: {' '.join(command)}")
-            run_command(command, timeout=kokoro_settings.get("timeout", 300))
-
-            if not tmp_out.exists():
-                raise FileNotFoundError("Kokoro TTS command did not produce an output file.")
-
+        if output_path.suffix == ".wav":
+            write_wav(recorder, tmp_output)
         else:
-            raise ValueError(f"Unsupported TTS engine: {engine}")
+            metadata_path, cover_path = work_dir / "metadata.txt", None
+            title = book.title or Path(job.original_filename).stem
+            metadata_path.write_text(ffmetadata(recorder, title, book.author), encoding="utf-8")
+            if book.cover:
+                cover_path = work_dir / "cover.img"
+                cover_path.write_bytes(book.cover)
+            command = ffmpeg_command(recorder, metadata_path, cover_path, tmp_output)
+            try:
+                run_cancellable_command(db, job_id, command, timeout=6 * 3600, label="Audio encoding")
+            except CommandFailed:
+                if cover_path is None:
+                    raise
+                logger.warning("Encoding with the cover image failed for job %s; trying again without it.", job_id)
+                command = ffmpeg_command(recorder, metadata_path, None, tmp_output)
+                run_cancellable_command(db, job_id, command, timeout=6 * 3600, label="Audio encoding")
 
-        tmp_out.replace(out_path)
-        mark_job_as_completed(db, job_id, output_filepath_str=output_path_str, preview="Successfully generated audio.")
+        tmp_output.replace(output_path)
+        preview = "Successfully generated audio."
+        if len(book.chapters) > 1:
+            read = {id(chapter) for chapter in chapters}
+            preview = f"Read {len(chapters)} of {len(book.chapters)} chapters.\n" + "\n".join(
+                f"{number}. {chapter.title}{'' if id(chapter) in read else ' (skipped)'}" for number, chapter in enumerate(book.chapters, 1))
+        mark_job_as_completed(db, job_id, output_filepath_str=output_path_str, preview=preview)
         logger.info(f"TTS for job {job_id} completed.")
 
     except Exception as e:
         logger.exception(f"ERROR during TTS for job {job_id}")
         update_job_status(db, job_id, "failed", error=f"TTS failed: {e}")
     finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
         try:
             ensure_path_is_safe(input_path, [PATHS.UPLOADS_DIR, PATHS.CHUNK_TMP_DIR])
             input_path.unlink(missing_ok=True)
+            tmp_output.unlink(missing_ok=True)
         except Exception:
-            logger.exception("Failed to cleanup input file after TTS.")
+            logger.exception("Failed to clean up after TTS.")
         db.close()
-
-        # If this was a sub-job, trigger a progress update for its parent.
-        db_for_check = SessionLocal()
-        try:
-            job = get_job(db_for_check, job_id)
-            if job and job.parent_job_id:
-                _update_parent_zip_job_progress(job.parent_job_id)
-        finally:
-            db_for_check.close()
-
-        send_webhook_notification(job_id, app_config, base_url)
+        finish_task(job_id, app_config, base_url)
 
 PREVIEW_MAX_CHARS = 2000
 
@@ -1961,7 +2132,6 @@ def run_conversion_task(job_id: str,
     job_output_dir: Optional[Path] = None
     lo_profile_dir: Optional[Path] = None
 
-    POLL_INTERVAL = 1.0
     STDERR_SNIPPET = 4000
 
     def _parse_task_key(tool_name: str, tk: str, tool_cfg: dict, mapping: dict):
@@ -2018,38 +2188,6 @@ def run_conversion_task(job_id: str,
         except Exception:
             logger.exception("Failed to parse task_key for tool %s; continuing with defaults.", tool_name)
 
-    def _run_cancellable_command(command: List[str], timeout: int) -> subprocess.CompletedProcess:
-        """Runs the tool, polling the DB for cancellation. Raises Exception on failure/timeout/cancel."""
-        logger.debug("Launching conversion subprocess: %s", " ".join(shlex.quote(c) for c in command))
-        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
-                                    preexec_fn=_limit_resources_preexec, start_new_session=True)
-            start = time.monotonic()
-            while True:
-                try:
-                    ret = proc.wait(timeout=POLL_INTERVAL)
-                except subprocess.TimeoutExpired:
-                    ret = None
-                if ret is not None:
-                    err = _read_tail(err_f, STDERR_SNIPPET)
-                    if ret != 0:
-                        raise Exception(f"Conversion command failed (rc={ret}): {err}")
-                    return subprocess.CompletedProcess(args=command, returncode=ret, stdout=_read_tail(out_f, STDERR_SNIPPET), stderr=err)
-
-                job_status = _current_job_status(db, job_id)
-                if job_status is None:
-                    logger.warning("Job %s disappeared; killing conversion process.", job_id)
-                    _kill_process_tree(proc)
-                    raise Exception("Job disappeared during conversion")
-                if job_status == "cancelled":
-                    logger.info("Job %s cancelled; terminating conversion process.", job_id)
-                    _kill_process_tree(proc)
-                    raise Exception("Conversion cancelled")
-                if timeout and time.monotonic() - start > timeout:
-                    logger.warning("Conversion command timed out after %ss; terminating.", timeout)
-                    _kill_process_tree(proc)
-                    raise Exception(f"Conversion command timed out after {timeout}s")
-
     try:
         job = get_job(db, job_id)
         if not job:
@@ -2087,7 +2225,8 @@ def run_conversion_task(job_id: str,
         # Prepare atomic temp output on same FS
         output_path.parent.mkdir(parents=True, exist_ok=True)
         temp_output_file = output_path.with_name(f"{output_path.stem}.tmp-{uuid.uuid4().hex}{output_path.suffix}")
-        job_output_dir = PATHS.PROCESSED_DIR / f".tmp-{job_id}"
+        # Not a hidden directory: without Landlock, TeX runs with openin_any=p and reads nothing below one.
+        job_output_dir = PATHS.PROCESSED_DIR / f"tmp-{job_id}"
         shutil.rmtree(job_output_dir, ignore_errors=True)
         job_output_dir.mkdir(parents=True)
 
@@ -2103,10 +2242,19 @@ def run_conversion_task(job_id: str,
         command_template_str = tool_config.get("command_template")
         if not command_template_str:
             raise ValueError(f"Tool '{tool}' missing 'command_template' in configuration.")
+        uses_pandoc = is_pandoc(shlex.split(command_template_str))
+        if uses_pandoc:
+            # The job's private directory is the only place the sandbox lets it write to.
+            mapping["output"] = str(job_output_dir / f"{current_input_path.stem}{output_path.suffix}")
         command = validate_and_build_command(command_template_str, mapping)
         if not isinstance(command, (list, tuple)) or not command:
             raise ValueError("validate_and_build_command must return a non-empty list/tuple command.")
         command = [str(x) for x in command]
+        command_env, command_cwd = None, None
+        if uses_pandoc:
+            command, command_env = sandbox_pandoc(command, job_output_dir, output_path,
+                                                  allow_unsandboxed_tex=_env_flag("ALLOW_UNSANDBOXED_TEX"))
+            command_cwd = job_output_dir
 
         # LibreOffice instances sharing a profile hand documents to whichever instance is already
         # running and exit without converting, so concurrent jobs silently failed.
@@ -2115,7 +2263,8 @@ def run_conversion_task(job_id: str,
             command.insert(1, f"-env:UserInstallation={lo_profile_dir.as_uri()}")
 
         logger.info("Executing command: %s", " ".join(shlex.quote(c) for c in command))
-        _run_cancellable_command(command, timeout=int(tool_config.get("timeout", 300)))
+        run_cancellable_command(db, job_id, command, timeout=int(tool_config.get("timeout", 300)),
+                                env=command_env, cwd=command_cwd)
 
         if not (temp_output_file.exists() and temp_output_file.stat().st_size > 0):
             produced = _find_tool_output(job_output_dir, current_input_path.stem, output_path.suffix.lstrip('.'))
@@ -2173,6 +2322,21 @@ def run_conversion_task(job_id: str,
         except Exception:
             logger.exception("Failed to send webhook notification after conversion.")
 
+def resolve_tts_options(options: dict, app_config: dict) -> dict:
+    """Validates the text-to-speech options of a request and fills in defaults. Raises ValueError."""
+    tts_format = (options.get("tts_format") or "wav").lower()
+    if tts_format not in AUDIO_FORMATS:
+        raise ValueError(f"Invalid tts_format '{tts_format}'. Allowed: {', '.join(AUDIO_FORMATS)}")
+    skip_characters = options.get("skip_characters")
+    if skip_characters is None:
+        skip_characters = str(app_config.get("tts_settings", {}).get("skip_characters", DEFAULT_SKIP_CHARACTERS) or "")
+    if len(skip_characters) > MAX_SKIP_CHARACTERS:
+        raise ValueError(f"Too many characters to skip (at most {MAX_SKIP_CHARACTERS}).")
+    parse_skip_chapters(options.get("skip_chapters"))
+    return {"tts_format": tts_format, "skip_characters": skip_characters, "skip_chapters": options.get("skip_chapters") or "",
+            "skip_front_matter": options.get("skip_front_matter", True)}
+
+
 OCR_IMAGE_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.tiff', '.tif', '.bmp', '.webp'})
 
 
@@ -2204,6 +2368,7 @@ def dispatch_single_file_job(original_filename: str, input_filepath: str, task_t
         whisper_settings = app_config.get("transcription_settings", {}).get("whisper", {})
         try:
             model_size = resolve_whisper_model(options.get("model_size"), whisper_settings)
+            language = validate_whisper_language(options.get("language"))
         except ValueError as e:
             logger.warning(f"Not dispatching transcription for '{original_filename}': {e}")
             final_path.unlink(missing_ok=True)
@@ -2211,21 +2376,36 @@ def dispatch_single_file_job(original_filename: str, input_filepath: str, task_t
         output_suffix = '.srt' if options.get('generate_timestamps', False) else '.txt'
         processed_path = PATHS.PROCESSED_DIR / f"{Path(safe_filename).stem}_{job_id[:8]}{output_suffix}"
         job_data.processed_filepath = str(processed_path)
-        create_job(db=db, job=job_data)
-        run_transcription_task(job_data.id, str(final_path), str(processed_path), model_size, whisper_settings, app_config, base_url, generate_timestamps=options.get('generate_timestamps', False))
+        save_job(db=db, job=job_data)
+        run_transcription_task(
+            job_data.id,
+            str(final_path),
+            str(processed_path),
+            model_size,
+            whisper_settings,
+            app_config,
+            base_url,
+            generate_timestamps=options.get('generate_timestamps', False),
+            language=language,
+        )
     elif task_type == "tts":
+        if parent_job_id and Path(safe_filename).suffix.lower() not in TTS_EXTENSIONS:
+            logger.info(f"Skipping '{original_filename}' from batch job '{parent_job_id}': text-to-speech does not accept this file type.")
+            final_path.unlink(missing_ok=True)
+            return None
         try:
             validate_tts_model_name(options.get("model_name"))
+            tts_options = resolve_tts_options(options, app_config)
         except ValueError as e:
             logger.warning(f"Not dispatching TTS for '{original_filename}': {e}")
             final_path.unlink(missing_ok=True)
             return None
         tts_config = app_config.get("tts_settings", {})
         stem = Path(safe_filename).stem
-        processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}.wav"
+        processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}.{tts_options['tts_format']}"
         job_data.processed_filepath = str(processed_path)
-        create_job(db=db, job=job_data)
-        run_tts_task(job_data.id, str(final_path), str(processed_path), options.get("model_name"), tts_config, app_config, base_url)
+        save_job(db=db, job=job_data)
+        run_tts_task(job_data.id, str(final_path), str(processed_path), options.get("model_name"), tts_config, app_config, base_url, options=tts_options)
     elif task_type == "ocr":
         stem, suffix = Path(safe_filename).stem, Path(safe_filename).suffix.lower()
         if suffix not in OCR_IMAGE_EXTENSIONS and suffix != '.pdf':
@@ -2242,7 +2422,7 @@ def dispatch_single_file_job(original_filename: str, input_filepath: str, task_t
             return None
         processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}.pdf"
         job_data.processed_filepath = str(processed_path)
-        create_job(db=db, job=job_data)
+        save_job(db=db, job=job_data)
         if suffix in OCR_IMAGE_EXTENSIONS:
             run_image_ocr_task(job_data.id, str(final_path), str(processed_path), app_config, base_url, ocr_language)
         else:
@@ -2277,20 +2457,334 @@ def dispatch_single_file_job(original_filename: str, input_filepath: str, task_t
             processed_path = PATHS.PROCESSED_DIR / f"{original_stem}_{job_id}.pdf"
             job_data.processed_filepath = str(processed_path)
             job_data.task_type = 'academic_pandoc' # Use a more specific task type for the DB
-            create_job(db=db, job=job_data)
+            save_job(db=db, job=job_data)
             run_academic_pandoc_task(job_data.id, str(final_path), str(processed_path), task_key, APP_CONFIG, base_url)
         else:
             target_ext = task_key.split('_')[0]
             if tool == "ghostscript_pdf": target_ext = "pdf"
             processed_path = PATHS.PROCESSED_DIR / f"{original_stem}_{job_id}.{target_ext}"
             job_data.processed_filepath = str(processed_path)
-            create_job(db=db, job=job_data)
+            save_job(db=db, job=job_data)
             run_conversion_task(job_data.id, str(final_path), str(processed_path), tool, task_key, app_config.get("conversion_tools", {}), app_config, base_url)
+    elif task_type in ("pdf", "split_text"):
+        stem, suffix = Path(safe_filename).stem, Path(safe_filename).suffix.lower()
+        if suffix not in ({".pdf"} if task_type == "pdf" else TEXT_SPLIT_EXTENSIONS):
+            logger.info(f"Not dispatching {task_type} for '{original_filename}': unsupported file type.")
+            final_path.unlink(missing_ok=True)
+            return None
+        processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}{output_suffix_for(task_type, options)}"
+        job_data.processed_filepath = str(processed_path)
+        save_job(db=db, job=job_data)
+        if task_type == "pdf":
+            run_pdf_task(job_id, str(final_path), str(processed_path), options, app_config, base_url)
+        else:
+            run_split_text_task(job_id, str(final_path), str(processed_path), int(options["split_parts"]), app_config, base_url)
     else:
         logger.error(f"Invalid task type '{task_type}' for file {original_filename}")
         final_path.unlink(missing_ok=True)
         return None
     return job_id
+
+# --- PDF tools and text splitting ---
+def _zip_parts(parts: List[tuple], destination: Path):
+    """Writes (path, name in the archive) entries to a ZIP."""
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path, name in parts:
+            archive.write(path, arcname=name)
+
+
+def _part_names(job: Job, count: int, suffix: str) -> List[str]:
+    stem, digits = Path(safe_basename(job.original_filename)).stem, max(2, len(str(count)))
+    return [f"{stem}_{number:0{digits}d}{suffix}" for number in range(1, count + 1)]
+
+
+@huey.task()
+def run_pdf_task(job_id: str, input_path_str: Optional[str], output_path_str: str, options: dict, app_config: dict, base_url: str):
+    """
+    Rearranges, rotates, splits and compresses a PDF. Without an input file, `options["pages"]` lists
+    the pages of the result as [file, page number, rotation], from one or more earlier results.
+    """
+    db = SessionLocal()
+    output_path = Path(output_path_str)
+    tmp_output = output_path.with_name(f"{output_path.stem}.tmp-{uuid.uuid4().hex}{output_path.suffix}")
+    work_dir = PATHS.PROCESSED_DIR / f".tmp-{job_id}"
+    last_check = time.monotonic()
+
+    def on_progress(done: int, total: int):
+        nonlocal last_check
+        if time.monotonic() - last_check > 1:
+            last_check = time.monotonic()
+            if _current_job_status(db, job_id) in (None, "cancelled"):
+                raise InterruptedError("cancelled")
+            update_job_status(db, job_id, "processing", progress=80 * done // total)
+
+    try:
+        job = get_job(db, job_id)
+        if not job or job.status == "cancelled":
+            return
+        update_job_status(db, job_id, "processing")
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True)
+        if input_path_str:
+            numbers = parse_pages(options["pdf_pages"], len(open_pdf(Path(input_path_str)).pages))
+            pages = [(Path(input_path_str), number, options["pdf_rotate"]) for number in numbers]
+        else:
+            pages = [(ensure_path_is_safe(Path(path), [PATHS.PROCESSED_DIR]), number, rotation) for path, number, rotation in options["pages"]]
+        parts = write_pdfs(pages, options["pdf_split_every"], work_dir, on_progress)
+
+        if options["pdf_compress"]:
+            for number, part in enumerate(parts):
+                smaller = part.with_suffix(".small.pdf")
+                run_cancellable_command(db, job_id, compress_command(part, smaller, options["pdf_compress"]), timeout=1800, label="PDF compression")
+                # Ghostscript can make a file that is already compact larger.
+                if smaller.exists() and 0 < smaller.stat().st_size < part.stat().st_size:
+                    smaller.replace(part)
+                update_job_status(db, job_id, "processing", progress=80 + 15 * (number + 1) // len(parts))
+
+        if output_path.suffix == ".zip":
+            _zip_parts(list(zip(parts, _part_names(job, len(parts), ".pdf"))), tmp_output)
+        else:
+            shutil.move(parts[0], tmp_output)
+        tmp_output.replace(output_path)
+        summary = f"{len(pages)} page{'' if len(pages) == 1 else 's'}" + (f" in {len(parts)} files" if output_path.suffix == ".zip" else "")
+        mark_job_as_completed(db, job_id, output_filepath_str=output_path_str, preview=f"{summary}.")
+    except InterruptedError:
+        logger.info(f"PDF job {job_id} was cancelled or deleted.")
+    except Exception as e:
+        logger.exception(f"ERROR in PDF job {job_id}")
+        update_job_status(db, job_id, "failed", error=f"PDF task failed: {e}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        tmp_output.unlink(missing_ok=True)
+        if input_path_str:
+            try:
+                ensure_path_is_safe(Path(input_path_str), [PATHS.UPLOADS_DIR, PATHS.CHUNK_TMP_DIR]).unlink(missing_ok=True)
+            except Exception:
+                logger.exception("Failed to clean up after a PDF task.")
+        db.close()
+        finish_task(job_id, app_config, base_url)
+
+
+@huey.task()
+def run_split_text_task(job_id: str, input_path_str: str, output_path_str: str, parts: int, app_config: dict, base_url: str):
+    """Splits a text or Markdown file into a ZIP of about equally long files."""
+    db = SessionLocal()
+    input_path, output_path = Path(input_path_str), Path(output_path_str)
+    tmp_output = output_path.with_name(f"{output_path.stem}.tmp-{uuid.uuid4().hex}{output_path.suffix}")
+    try:
+        job = get_job(db, job_id)
+        if not job or job.status == "cancelled":
+            return
+        update_job_status(db, job_id, "processing")
+        suffix = input_path.suffix.lower()
+        pieces = split_text(read_text(input_path), parts, markdown=suffix != ".txt")
+        if not pieces:
+            raise ValueError("The file is empty.")
+        names = _part_names(job, len(pieces), suffix)
+        with zipfile.ZipFile(tmp_output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, piece in zip(names, pieces):
+                archive.writestr(name, piece)
+        tmp_output.replace(output_path)
+        mark_job_as_completed(db, job_id, output_filepath_str=output_path_str, preview=f"Split into {len(pieces)} files:\n" + "\n".join(
+            f"{name} ({len(piece):,} characters)" for name, piece in zip(names, pieces)))
+    except Exception as e:
+        logger.exception(f"ERROR while splitting the text of job {job_id}")
+        update_job_status(db, job_id, "failed", error=f"Splitting failed: {e}")
+    finally:
+        tmp_output.unlink(missing_ok=True)
+        try:
+            ensure_path_is_safe(input_path, [PATHS.UPLOADS_DIR, PATHS.CHUNK_TMP_DIR]).unlink(missing_ok=True)
+        except Exception:
+            logger.exception("Failed to clean up after splitting a text.")
+        db.close()
+        finish_task(job_id, app_config, base_url)
+
+
+# --- Pipelines: a job that takes the result of another job as its input ---
+def output_suffix_for(task_type: str, options: dict) -> str:
+    """Extension of the file a task will produce."""
+    if task_type == "transcription":
+        return ".srt" if options.get("generate_timestamps") else ".txt"
+    if task_type == "tts":
+        return f".{options['tts_format']}"
+    if task_type == "conversion":
+        tool, task_key = _parse_tool_and_task_key(options["output_format"], APP_CONFIG.get("conversion_tools", {}).keys())
+        return ".pdf" if tool in ("ghostscript_pdf", "pandoc_academic") else f".{task_key.split('_')[0]}"
+    if task_type == "pdf":
+        return ".zip" if options.get("pdf_split_every") else ".pdf"
+    return ".zip" if task_type == "split_text" else ".pdf"
+
+
+def input_problem(task_type: str, options: dict, suffix: str) -> str:
+    """Why a task can't use a file with this extension, or ''. ZIP files are processed file by file."""
+    if suffix == ".zip":
+        return ""
+    if task_type == "conversion":
+        tool, _task_key = _parse_tool_and_task_key(options["output_format"], APP_CONFIG.get("conversion_tools", {}).keys())
+        accepted = {str(ext).lower() for ext in APP_CONFIG["conversion_tools"][tool].get("supported_input") or []}
+    elif task_type == "transcription":
+        guessed = mimetypes.guess_type(f"x{suffix}")[0] or ""
+        accepted = {suffix} if guessed.startswith(("audio/", "video/")) or suffix in (".m4b", ".opus", ".mkv", ".flac") else set()
+    else:
+        accepted = {"tts": TTS_EXTENSIONS, "ocr": OCR_IMAGE_EXTENSIONS | {".pdf"}, "pdf": {".pdf"}, "split_text": TEXT_SPLIT_EXTENSIONS}[task_type]
+    return "" if not accepted and task_type == "conversion" or suffix in accepted else f"This step can't use {suffix or 'this type of'} files."
+
+
+def _start_step(db: Session, step: Job, source: Optional[Job]) -> None:
+    """Starts a waiting step, or fails it when its input will never exist."""
+    options, step_id = json.loads(step.step_options), step.id
+    # Whoever clears the options starts the step: the worker and a request may both get here.
+    claimed = db.query(Job).filter(Job.id == step_id, Job.step_options.isnot(None)).update({"step_options": None}, synchronize_session=False)
+    db.commit()
+    if claimed != 1:
+        return
+    db.expire_all()
+    if step.status == "pending":
+        try:
+            if source is None:
+                raise ValueError("the previous step was deleted.")
+            if source.status != "completed":
+                raise ValueError(f"the previous step {'was cancelled' if source.status == 'cancelled' else 'failed'}.")
+            result = ensure_path_is_safe(Path(source.processed_filepath or ""), [PATHS.PROCESSED_DIR])
+            if not result.is_file():
+                raise ValueError("the file of the previous step no longer exists.")
+            task_type, suffix = options["task_type"], result.suffix.lower()
+            problem = input_problem(task_type, options, suffix)
+            if problem:
+                raise ValueError(problem)
+            name = f"{Path(source.original_filename).stem}{suffix}"
+            input_path = PATHS.UPLOADS_DIR / f"{Path(safe_basename(name)).stem}_{step_id}{suffix}"
+            shutil.copyfile(result, input_path)
+            user = {"sub": step.user_id}
+            if step.task_type == "unzip":
+                step.original_filename, step.input_filepath, step.input_filesize = name, str(input_path), input_path.stat().st_size
+                db.commit()
+                unzip_and_dispatch_task(step_id, str(input_path), task_type, options, user, APP_CONFIG, "")
+            elif not dispatch_single_file_job(name, str(input_path), task_type, user, db, APP_CONFIG, "", job_id=step_id, options=options):
+                raise ValueError("this file type is not supported for the selected task.")
+            return
+        except Exception as e:
+            logger.warning(f"Could not start step {step_id}: {e}")
+            update_job_status(db, step_id, "failed", error=f"Not started: {e}")
+    start_next_steps(step_id)
+
+
+def start_next_steps(source_job_id: str) -> None:
+    """Starts the steps that wait for this job, once it is finished."""
+    reload_app_config_if_changed()
+    db = SessionLocal()
+    try:
+        source = get_job(db, source_job_id)
+        if source and source.status not in FINAL_JOB_STATES:
+            return
+        for step in db.query(Job).filter(Job.source_job_id == source_job_id, Job.step_options.isnot(None)).all():
+            _start_step(db, step, source)
+    except Exception:
+        logger.exception(f"Could not start the next steps of job {source_job_id}")
+    finally:
+        db.close()
+
+
+@huey.signal(huey_signals.SIGNAL_COMPLETE, huey_signals.SIGNAL_ERROR)
+def _after_task(_signal, task, _exc=None):
+    # The first argument of every task that works on a job is the id of the job.
+    if task.args and isinstance(task.args[0], str):
+        start_next_steps(task.args[0])
+
+
+@huey.task()
+def start_next_steps_task(source_job_id: str):
+    """For a step added to a finished job: copying a large file is the worker's business."""
+    start_next_steps(source_job_id)
+
+
+@huey.periodic_task(crontab(minute="*"))
+def start_overlooked_steps():
+    """Steps whose previous job was cancelled before it ran, deleted, or cut off by a restart."""
+    db = SessionLocal()
+    try:
+        sources = {row[0] for row in db.query(Job.source_job_id).filter(Job.step_options.isnot(None)).all()}
+    finally:
+        db.close()
+    for source_job_id in sources:
+        start_next_steps(source_job_id)
+
+
+# --- Voice samples ---
+VOICE_SAMPLE_TEXTS = {
+    "en": "Hello! This is how I sound when I read your documents aloud.",
+    "de": "Hallo! So klinge ich, wenn ich deine Dokumente vorlese.",
+    "fr": "Bonjour ! Voici ma voix lorsque je lis vos documents.",
+    "es": "¡Hola! Así sueno cuando leo tus documentos en voz alta.",
+    "it": "Ciao! Questa è la mia voce quando leggo i tuoi documenti.",
+    "pt": "Olá! É assim que eu soo quando leio os seus documentos.",
+    "nl": "Hallo! Zo klink ik als ik je documenten voorlees.",
+    "pl": "Cześć! Tak brzmię, gdy czytam twoje dokumenty na głos.",
+    "ru": "Здравствуйте! Так я звучу, когда читаю ваши документы.",
+    "uk": "Вітаю! Так я звучу, коли читаю ваші документи.",
+    "tr": "Merhaba! Belgelerinizi okurken sesim böyle.",
+    "zh": "你好！这就是我为你朗读文档时的声音。",
+    "ja": "こんにちは。文書を読み上げるときの声です。",
+    "ko": "안녕하세요. 문서를 읽어 드릴 때의 목소리입니다.",
+}
+VOICE_LANGUAGE_NAMES = {"english": "en", "german": "de", "french": "fr", "spanish": "es", "italian": "it", "portuguese": "pt",
+                        "russian": "ru", "chinese": "zh", "japanese": "ja", "korean": "ko", "cmn": "zh"}
+VOICE_SAMPLE_WAIT_SECONDS = 600
+
+
+def voice_sample_text(model_name: str) -> str:
+    parts = model_name.split("/")
+    language = re.split(r"[_-]", (parts[1] if len(parts) == 3 else parts[-1]).lower())[0]
+    return VOICE_SAMPLE_TEXTS.get(VOICE_LANGUAGE_NAMES.get(language, language), VOICE_SAMPLE_TEXTS["en"])
+
+
+def _voice_sample_path(model_name: str) -> Path:
+    engine_name = model_name.split("/")[0] if "/" in model_name else "piper"
+    # Another speaking rate or model in the settings makes another sample.
+    key = json.dumps([model_name, voice_sample_text(model_name), _tts_engine_settings(engine_name)], sort_keys=True, default=str)
+    return PATHS.DATA_DIR / "voice_samples" / f"{hashlib.sha256(key.encode()).hexdigest()[:32]}.wav"
+
+
+@huey.task(priority=10)
+def make_voice_sample_task(model_name: str, sample_path_str: str, tts_settings: dict):
+    """Speaks a sentence with the voice. Runs in the worker, which keeps the voice models loaded."""
+    sample_path = Path(sample_path_str)
+    work_dir = Path(tempfile.mkdtemp(prefix="filewizard-voice-"))
+    try:
+        synthesize = make_synthesizer(model_name, tts_settings, work_dir, lambda command, timeout: run_command(command, timeout=int(timeout)))
+        with SpeechRecorder(work_dir / "speech.pcm") as recorder:
+            recorder.add(*synthesize(voice_sample_text(model_name)))
+        if not recorder.samples:
+            raise ValueError("The speech engine returned no audio.")
+        tmp_path = sample_path.with_suffix(f".tmp-{uuid.uuid4().hex}")
+        write_wav(recorder, tmp_path)
+        tmp_path.replace(sample_path)
+    except Exception as e:
+        logger.exception(f"Could not make a sample of the voice {model_name}")
+        sample_path.with_suffix(".error").write_text(str(e)[:500], encoding="utf-8")
+    finally:
+        sample_path.with_suffix(".pending").unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# Text files that a document in an academic ZIP can include (\input, bibliographies, CSV tables).
+# TeX finds images itself.
+PANDOC_INCLUDE_EXTENSIONS = frozenset({".tex", ".ltx", ".sty", ".cls", ".bib", ".md", ".txt", ".csv"})
+MAX_CSL_STYLE_BYTES = 5 * 1024 * 1024
+
+
+def download_csl_style(url: str, target: Path) -> Path:
+    """Fetches a citation style configured in academic_settings."""
+    with httpx.stream("GET", url, follow_redirects=True, timeout=30) as response:
+        response.raise_for_status()
+        content = b""
+        for chunk in response.iter_bytes():
+            content += chunk
+            if len(content) > MAX_CSL_STYLE_BYTES:
+                raise ValueError(f"The citation style at {url} is too large.")
+    target.write_bytes(content)
+    return target
+
 
 @huey.task()
 def run_academic_pandoc_task(job_id: str, input_path_str: str, output_path_str: str, task_key: str, app_config: dict, base_url: str):
@@ -2339,7 +2833,8 @@ def run_academic_pandoc_task(job_id: str, input_path_str: str, output_path_str: 
         update_job_status(db, job_id, "processing", progress=40)
 
         # 3. Build Pandoc command
-        command = ['pandoc', str(main_doc), '-o', str(output_path)]
+        built_pdf = unzip_dir / f"{job_id}.pdf"
+        command = ['pandoc', str(main_doc), '-o', str(built_pdf)]
         command.extend(['--bibliography', str(bib_file)])
         command.append('--citeproc') # Use the citation processor
 
@@ -2358,21 +2853,31 @@ def run_academic_pandoc_task(job_id: str, input_path_str: str, output_path_str: 
             except KeyError:
                 logger.warning(f"No CSL style found for key '{style_key}'. Pandoc will use its default.")
 
+        if csl_path_or_url and urlparse(str(csl_path_or_url)).scheme in ("http", "https"):
+            # From the settings, never from the ZIP. Fetched here because the sandbox has no network.
+            csl_path_or_url = str(download_csl_style(csl_path_or_url, unzip_dir / f"{job_id}.csl"))
         if csl_path_or_url:
             command.extend(['--csl', csl_path_or_url])
 
         command.extend(['--pdf-engine', 'xelatex'])
+        includes = [str(p.relative_to(unzip_dir)) for p in sorted(unzip_dir.rglob("*"))
+                    if p.is_file() and p.suffix.lower() in PANDOC_INCLUDE_EXTENSIONS]
+        command, command_env = sandbox_pandoc(command, unzip_dir, built_pdf, includes,
+                                              allow_unsandboxed_tex=_env_flag("ALLOW_UNSANDBOXED_TEX"))
 
         update_job_status(db, job_id, "processing", progress=50)
         logger.info(f"Executing Pandoc command for job {job_id}: {' '.join(command)}")
 
         # 4. Run pandoc in the unzipped directory so relative resources resolve
         try:
-            run_command(command, timeout=300, cwd=unzip_dir)
+            run_command(command, timeout=300, cwd=unzip_dir, env=command_env)
         except Exception as e:
             raise Exception(f"Pandoc compilation failed. Please check your document for errors. {str(e)[:2000]}") from e
 
         # 5. Verify output
+        if built_pdf.exists():
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(built_pdf, output_path)
         if not output_path.exists() or output_path.stat().st_size == 0:
             raise Exception("Pandoc conversion failed: The tool produced an empty or missing output file.")
 
@@ -2565,6 +3070,7 @@ def _init_huey_worker():
     """
     global _cache_cleanup_thread, _interrupted_jobs_recovered
     with _huey_startup_lock:
+        add_missing_columns(engine)  # the worker may be up before the web server
         if not APP_CONFIG:
             try:
                 load_app_config()
@@ -2628,7 +3134,7 @@ def cleanup_stale_uploads():
     db = SessionLocal()
     try:
         candidates = ([p for p in PATHS.CHUNK_TMP_DIR.iterdir()] + list(PATHS.UPLOADS_DIR.glob("unzipped_*"))
-                      + list(PATHS.PROCESSED_DIR.glob(".tmp-*")))
+                      + list(PATHS.PROCESSED_DIR.glob(".tmp-*")) + list(PATHS.PROCESSED_DIR.glob("tmp-*")))
         for entry in candidates:
             try:
                 if not entry.is_dir() or entry.is_symlink() or entry.stat().st_mtime >= cutoff:
@@ -2641,6 +3147,9 @@ def cleanup_stale_uploads():
                 removed += 1
             except OSError:
                 logger.exception(f"Could not remove stale upload directory {entry}")
+        # PDFs uploaded for the page editor
+        before = (datetime.now(timezone.utc) - timedelta(hours=STALE_UPLOAD_HOURS)).replace(tzinfo=None)
+        delete_jobs_and_files(db, db.query(Job).filter(Job.task_type == SOURCE_TASK, Job.created_at < before).all())
     finally:
         db.close()
     if removed:
@@ -2650,17 +3159,6 @@ def cleanup_stale_uploads():
 # --------------------------------------------------------------------------------
 # --- 5. FASTAPI APPLICATION
 # --------------------------------------------------------------------------------
-
-# --- SSE Broadcaster for real-time UI updates ---
-import asyncio
-import json
-
-
-
-
-
-# --------------------------------------------------------------------------------
-# --- 2. DATABASE & Schemas
 
 async def download_kokoro_models_if_missing():
     """Checks for Kokoro TTS model files and downloads them if they don't exist or are empty."""
@@ -2677,17 +3175,13 @@ async def download_kokoro_models_if_missing():
         }
     }
     # All gunicorn workers run this at startup; only one may download, and files appear atomically.
-    lock_file = open(PATHS.KOKORO_TTS_MODELS_DIR / ".download.lock", "w")
-    try:
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock_file.close()
-        logger.info("Another worker is checking/downloading the Kokoro TTS models.")
-        return
-    try:
+    with open(PATHS.KOKORO_TTS_MODELS_DIR / ".download.lock", "w") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.info("Another worker is checking/downloading the Kokoro TTS models.")
+            return
         await _download_kokoro_files(files_to_download)
-    finally:
-        lock_file.close()
 
 
 async def _download_kokoro_files(files_to_download: dict):
@@ -2737,12 +3231,14 @@ async def lifespan(app: FastAPI):
     create_attempts = 3
     for attempt in range(1, create_attempts + 1):
         try:
+            add_missing_columns(engine)
             # use engine.begin() to ensure the DDL runs in a connection/transaction context
             with engine.begin() as conn:
                 Base.metadata.create_all(bind=conn)
                 # create_all() skips tables that already exist, including their new indexes.
-                for index in Job.__table__.indexes:
-                    index.create(bind=conn, checkfirst=True)
+                for table in (Job.__table__, ApiKey.__table__):
+                    for index in table.indexes:
+                        index.create(bind=conn, checkfirst=True)
             logger.info("Database tables ensured (create_all succeeded).")
             break
         except OperationalError as oe:
@@ -2785,6 +3281,10 @@ async def lifespan(app: FastAPI):
         logger.warning("piper-tts is not installed. Piper TTS features will be disabled. Install with: pip install piper-tts")
     if not shutil.which("kokoro-tts"):
         logger.warning("kokoro-tts command not found in PATH. Kokoro TTS features will be disabled.")
+
+    if not landlock_abi():
+        logger.warning("Landlock is not available, so Pandoc can't make PDFs%s. See 'Pandoc to PDF' in docs/docker.md.",
+                       " in a sandbox (ALLOW_UNSANDBOXED_TEX is set)" if _env_flag("ALLOW_UNSANDBOXED_TEX") else "")
 
     ENV = os.environ.get('ENV', 'dev').lower()
     ALLOW_LOCAL_ONLY = os.environ.get('ALLOW_LOCAL_ONLY', 'false').lower() == 'true'
@@ -2886,7 +3386,7 @@ if CORS_ALLOWED_ORIGINS:
         CORSMiddleware,
         allow_origins=CORS_ALLOWED_ORIGINS,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -2960,7 +3460,7 @@ app.add_middleware(SecurityMiddleware)
 
 # File downloads are served as they are: compressing them on the fly costs CPU (most outputs are
 # compressed already) and drops Content-Length, so browsers could not show download progress.
-UNCOMPRESSED_PATHS = ("/download",)
+UNCOMPRESSED_PATHS = ("/download", "/preview")
 
 
 class CompressionMiddleware:
@@ -3008,7 +3508,7 @@ templates = Jinja2Templates(directory=str(PATHS.BASE_DIR / "templates"))
 templates.env.globals["static_version"] = _static_files_version(PATHS.BASE_DIR / "static")
 
 # --- AUTH & USER HELPERS ---
-http_bearer = HTTPBearer()
+http_bearer = HTTPBearer(auto_error=False)
 
 LOCAL_USER = {'sub': 'local_user', 'email': 'local@user.com', 'name': 'Local User'}
 
@@ -3027,7 +3527,34 @@ def get_current_user(request: Request):
     return user
 
 
+def _user_from_api_key(raw_key: str) -> dict:
+    db = SessionLocal()
+    try:
+        row = get_active_api_key_by_hash(db, hash_api_key(raw_key))
+        if not row:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
+        user = {"sub": row.user_id, "name": row.user_email or row.user_id}
+        if row.user_email:
+            user["email"] = row.user_email
+            user["email_verified"] = True
+        if not is_user_allowed(user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not allowed to use this service.",
+            )
+        try:
+            touch_api_key_last_used(db, row)
+        except Exception:
+            db.rollback()
+            logger.debug("Could not update last_used_at for API key %s", row.id, exc_info=True)
+        return user
+    finally:
+        db.close()
+
+
 async def _user_from_bearer_token(token: str) -> dict:
+    if is_api_key_token(token):
+        return _user_from_api_key(token)
     if not check_oidc_availability():
         logger.warning("OIDC not available for API authentication")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication system is not properly configured")
@@ -3041,21 +3568,27 @@ async def _user_from_bearer_token(token: str) -> dict:
     return user
 
 
-async def require_api_user(request: Request, creds: HTTPAuthorizationCredentials = Depends(http_bearer)):
-    """Dependency for API routes requiring OIDC bearer token authentication."""
+async def require_api_user(request: Request, creds: Optional[HTTPAuthorizationCredentials] = Depends(http_bearer)):
+    """Dependency for API routes accepting a scoped API key (X-API-Key / Bearer fw_...) or OIDC bearer token."""
     if LOCAL_ONLY_MODE:
         # Same identity as the UI, so API jobs show up in the history and their downloads work.
         return LOCAL_USER
-    if not creds:
+    x_api_key = (request.headers.get("x-api-key") or "").strip()
+    if x_api_key:
+        return _user_from_api_key(x_api_key)
+    if not creds or not creds.credentials.strip():
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
-    return await _user_from_bearer_token(creds.credentials)
+    return await _user_from_bearer_token(creds.credentials.strip())
 
 
 async def require_user_or_api(request: Request):
-    """Accepts a browser session or, for API clients, an OIDC bearer token."""
+    """Accepts a browser session, an X-API-Key header, or an Authorization Bearer API key / OIDC token."""
     user = get_current_user(request)
     if user:
         return user
+    x_api_key = (request.headers.get("x-api-key") or "").strip()
+    if x_api_key:
+        return _user_from_api_key(x_api_key)
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() == "bearer" and token.strip():
         return await _user_from_bearer_token(token.strip())
@@ -3082,11 +3615,36 @@ def check_oidc_availability():
     return not getattr(app.state, 'oidc_registration_failed', True)
 
 # --- FILE SAVING UTILITY ---
+MIN_FREE_DISK_MB = _env_int("MIN_FREE_DISK_MB", 512)
+RATE_LIMIT_AUTH_PER_MIN = _env_int("RATE_LIMIT_AUTH_PER_MIN", 30)
+RATE_LIMIT_API_PER_MIN = _env_int("RATE_LIMIT_API_PER_MIN", 120)
+_auth_rate_limiter = RateLimiter(RATE_LIMIT_AUTH_PER_MIN, window_seconds=60)
+_api_rate_limiter = RateLimiter(RATE_LIMIT_API_PER_MIN, window_seconds=60)
+
+
+def _enforce_disk_space() -> None:
+    try:
+        check_free_disk_space([PATHS.UPLOADS_DIR, PATHS.PROCESSED_DIR], MIN_FREE_DISK_MB)
+    except RuntimeError as e:
+        raise HTTPException(status_code=status.HTTP_507_INSUFFICIENT_STORAGE, detail=str(e))
+
+
+def _enforce_rate_limit(limiter: RateLimiter, request: Request) -> None:
+    allowed, retry_after = limiter.check(_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 async def save_upload_file(upload_file: UploadFile, destination: Path) -> int:
     """
     Saves an uploaded file to a destination, handling size limits and validating file type.
     This function is used by both the simple API and the legacy direct-upload routes.
     """
+    _enforce_disk_space()
     max_size = APP_CONFIG.get("app_settings", {}).get("max_file_size_bytes", 100 * 1024 * 1024)
     
     # Validate file type before processing
@@ -3146,6 +3704,7 @@ async def upload_chunk(
     temp_dir = chunk_dir_for(user, upload_id)
     if not 0 <= chunk_number < MAX_UPLOAD_CHUNKS:
         raise HTTPException(status_code=400, detail="Invalid chunk_number.")
+    _enforce_disk_space()
     chunk_path = temp_dir / f"{chunk_number}.chunk"
     max_size = _max_upload_bytes()
 
@@ -3217,7 +3776,7 @@ async def _stitch_chunks(temp_dir: Path, final_path: Path, total_chunks: int):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-UPLOAD_TASK_TYPES = {"conversion", "ocr", "transcription", "tts"}
+UPLOAD_TASK_TYPES = {"conversion", "ocr", "transcription", "tts", "pdf", "split_text"}
 
 
 def _require_tool_available(tool: str):
@@ -3237,11 +3796,17 @@ def _validate_task_options(task_type: str, options: dict, is_zip: bool) -> Optio
         if task_type == "transcription":
             whisper_settings = APP_CONFIG.get("transcription_settings", {}).get("whisper", {})
             options["model_size"] = resolve_whisper_model(options.get("model_size"), whisper_settings)
+            options["language"] = validate_whisper_language(options.get("language"))
         elif task_type == "tts":
             validate_tts_model_name(options.get("model_name"))
+            options.update(resolve_tts_options(options, APP_CONFIG))
         elif task_type == "ocr":
             ocr_settings = APP_CONFIG.get("ocr_settings", {}).get("ocrmypdf", {})
             options["ocr_language"] = resolve_ocr_language(options.get("ocr_language"), ocr_settings)
+        elif task_type == "pdf":
+            options.update(resolve_pdf_options(options))
+        elif task_type == "split_text":
+            options["split_parts"] = resolve_split_parts(options.get("split_parts"))
         elif task_type == "conversion":
             all_tools = APP_CONFIG.get("conversion_tools", {}).keys()
             tool, task_key = _parse_tool_and_task_key(options.get("output_format") or "", all_tools)
@@ -3283,10 +3848,11 @@ async def finalize_upload(request: Request, payload: FinalizeUploadPayload, user
 
         safe_filename = safe_basename(payload.original_filename)
         is_zip = Path(safe_filename).suffix == '.zip'
-        options = {"model_size": payload.model_size, "model_name": payload.model_name,
-                   "output_format": payload.output_format, "generate_timestamps": payload.generate_timestamps,
-                   "ocr_language": payload.ocr_language, "callback_url": payload.callback_url}
-        tool, task_key = _validate_task_options(payload.task_type, options, is_zip) or (None, None)
+        options = payload.model_dump(exclude={"task_type", "upload_id", "original_filename", "total_chunks"})
+        is_source = payload.task_type == SOURCE_TASK
+        if is_source and Path(safe_filename).suffix.lower() != ".pdf":
+            raise HTTPException(status_code=400, detail="The page editor only takes PDF files.")
+        tool, task_key = (None if is_source else _validate_task_options(payload.task_type, options, is_zip)) or (None, None)
     except HTTPException:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
@@ -3297,7 +3863,16 @@ async def finalize_upload(request: Request, payload: FinalizeUploadPayload, user
 
     base_url = str(request.base_url)
 
-    if tool == 'pandoc_academic':
+    if is_source:
+        # A PDF for the page editor: kept like a result, so its pages can be shown and used.
+        stored_path = PATHS.PROCESSED_DIR / final_path.name
+        await run_in_threadpool(shutil.move, final_path, stored_path)
+        create_job(db=db, job=JobCreate(
+            id=job_id, user_id=user['sub'], task_type=SOURCE_TASK, original_filename=payload.original_filename,
+            input_filepath="", input_filesize=stored_path.stat().st_size, processed_filepath=str(stored_path),
+        ))
+        mark_job_as_completed(db, job_id, output_filepath_str=str(stored_path))
+    elif tool == 'pandoc_academic':
         # This is a single job that processes a ZIP file as a project.
         dispatch_single_file_job(payload.original_filename, str(final_path), "conversion", user, db, APP_CONFIG, base_url, job_id=job_id, options=options)
 
@@ -3327,6 +3902,7 @@ async def finalize_upload(request: Request, payload: FinalizeUploadPayload, user
 async def submit_audio_transcription(
     request: Request, file: UploadFile = File(...), model_size: str = Form("base"),
     generate_timestamps: bool = Form(False),
+    language: Optional[str] = Form(None),
     db: Session = Depends(get_db), user: dict = Depends(require_user)
 ):
     allowed_audio_exts = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus"}
@@ -3336,6 +3912,10 @@ async def submit_audio_transcription(
     whisper_config = APP_CONFIG.get("transcription_settings", {}).get("whisper", {})
     if model_size not in whisper_config.get("allowed_models", []):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid model size: {model_size}.")
+    try:
+        validated_language = validate_whisper_language(language)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     job_id, safe_name = uuid.uuid4().hex, safe_basename(file.filename)
     stem, suffix = Path(safe_name).stem, Path(safe_name).suffix
@@ -3348,7 +3928,17 @@ async def submit_audio_transcription(
     job_data = JobCreate(id=job_id, user_id=user['sub'], task_type="transcription", original_filename=file.filename,
                          input_filepath=str(upload_path), input_filesize=input_size, processed_filepath=str(processed_path))
     new_job = create_job(db=db, job=job_data)
-    run_transcription_task(new_job.id, str(upload_path), str(processed_path), model_size, whisper_settings=whisper_config, app_config=APP_CONFIG, base_url=base_url, generate_timestamps=generate_timestamps)
+    run_transcription_task(
+        new_job.id,
+        str(upload_path),
+        str(processed_path),
+        model_size,
+        whisper_settings=whisper_config,
+        app_config=APP_CONFIG,
+        base_url=base_url,
+        generate_timestamps=generate_timestamps,
+        language=validated_language,
+    )
     return {"job_id": new_job.id, "status": new_job.status, "status_url": f"/job/{new_job.id}"}
 
 @app.post("/convert-file", status_code=status.HTTP_202_ACCEPTED)
@@ -3419,26 +4009,6 @@ async def submit_image_ocr(request: Request, file: UploadFile = File(...), db: S
 # --------------------------------------------------------------------------------
 # --- API V1 ROUTES (for programmatic access)
 # --------------------------------------------------------------------------------
-def is_allowed_callback_url(url: str, allowed: List[str]) -> bool:
-    if not allowed:
-        return False
-    try:
-        parsed = urlparse(url)
-        if not parsed.scheme or not parsed.netloc:
-            return False
-        for a in allowed:
-            ap = urlparse(a)
-            if ap.scheme and ap.netloc:
-                if parsed.scheme == ap.scheme and parsed.netloc == ap.netloc:
-                    return True
-            else:
-                # support legacy prefix entries - keep fallback
-                if url.startswith(a):
-                    return True
-        return False
-    except Exception:
-        return False
-
 @app.get("/api/v1/ocr-languages")
 async def get_ocr_languages(user: dict = Depends(require_user_or_api)):
     """Installed Tesseract languages and the configured default."""
@@ -3448,7 +4018,7 @@ async def get_ocr_languages(user: dict = Depends(require_user_or_api)):
 
 
 @app.get("/api/v1/tts-voices")
-async def get_tts_voices_list(user: dict = Depends(require_user)):
+async def get_tts_voices_list(user: dict = Depends(require_user_or_api)):
     if not installed_tts_engines():
         return JSONResponse(content={"error": "TTS feature not configured on server (no TTS engines found)."}, status_code=501)
     # Listing can take a while (network, kokoro-tts runs); it must not block the event loop.
@@ -3461,7 +4031,10 @@ async def api_process_file(
     model_size: Optional[str] = Form("base"), model_name: Optional[str] = Form(None),
     output_format: Optional[str] = Form(None),
     generate_timestamps: bool = Form(False),
+    language: Optional[str] = Form(None),
     ocr_language: Optional[str] = Form(None),
+    tts_format: str = Form("wav"), skip_characters: Optional[str] = Form(None),
+    skip_chapters: str = Form(""), skip_front_matter: bool = Form(True),
     db: Session = Depends(get_db), user: dict = Depends(require_api_user)
 ):
     """
@@ -3470,6 +4043,7 @@ async def api_process_file(
     Requires bearer token authentication unless in LOCAL_ONLY_MODE.
     """
     webhook_config = APP_CONFIG.get("webhook_settings", {})
+    _enforce_rate_limit(_api_rate_limiter, request)
     if not webhook_config.get("enabled", False):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Webhook processing is disabled on the server.")
 
@@ -3481,21 +4055,25 @@ async def api_process_file(
     job_id = uuid.uuid4().hex
     safe_name = safe_basename(file.filename)
     stem, suffix = Path(safe_name).stem, Path(safe_name).suffix
+    validated_language = None
     if task_type == "transcription":
         whisper_config = APP_CONFIG.get("transcription_settings", {}).get("whisper", {})
         try:
             model_size = resolve_whisper_model(model_size, whisper_config)
+            validated_language = validate_whisper_language(language)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}{'.srt' if generate_timestamps else '.txt'}"
     elif task_type == "tts":
-        if not is_allowed_file(file.filename, {".txt"}):
-            raise HTTPException(status_code=400, detail="Invalid file type for TTS, requires .txt")
+        if not is_allowed_file(file.filename, TTS_EXTENSIONS):
+            raise HTTPException(status_code=400, detail=f"Invalid file type for TTS, requires one of {', '.join(sorted(TTS_EXTENSIONS))}")
         try:
             validate_tts_model_name(model_name)
+            tts_options = resolve_tts_options({"tts_format": tts_format, "skip_characters": skip_characters, "skip_chapters": skip_chapters,
+                                               "skip_front_matter": skip_front_matter}, APP_CONFIG)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}.wav"
+        processed_path = PATHS.PROCESSED_DIR / f"{stem}_{job_id}.{tts_options['tts_format']}"
     elif task_type == "conversion":
         if not output_format:
             raise HTTPException(status_code=400, detail="output_format is required for conversion task.")
@@ -3541,9 +4119,19 @@ async def api_process_file(
 
     # --- API Task Dispatching Logic ---
     if task_type == "transcription":
-        run_transcription_task(job_id, str(upload_path), str(processed_path), model_size, whisper_config, APP_CONFIG, base_url, generate_timestamps=generate_timestamps)
+        run_transcription_task(
+            job_id,
+            str(upload_path),
+            str(processed_path),
+            model_size,
+            whisper_config,
+            APP_CONFIG,
+            base_url,
+            generate_timestamps=generate_timestamps,
+            language=validated_language,
+        )
     elif task_type == "tts":
-        run_tts_task(job_id, str(upload_path), str(processed_path), model_name, APP_CONFIG.get("tts_settings", {}), APP_CONFIG, base_url)
+        run_tts_task(job_id, str(upload_path), str(processed_path), model_name, APP_CONFIG.get("tts_settings", {}), APP_CONFIG, base_url, options=tts_options)
     elif task_type == "conversion":
         run_conversion_task(job_id, str(upload_path), str(processed_path), tool, task_key, conversion_tools, APP_CONFIG, base_url)
     elif task_type == "ocr":
@@ -3552,6 +4140,143 @@ async def api_process_file(
         run_image_ocr_task(job_id, str(upload_path), str(processed_path), APP_CONFIG, base_url, ocr_language)
 
     return {"job_id": job_id, "status": "pending"}
+
+
+def url_import_enabled() -> bool:
+    return bool(APP_CONFIG.get("url_import_settings", {}).get("enabled", True)) and importlib.util.find_spec("yt_dlp") is not None
+
+
+@app.post("/api/v1/transcribe-url", response_model=JobSchema, status_code=status.HTTP_202_ACCEPTED)
+async def transcribe_url(request: Request, payload: TranscribeUrlPayload, user: dict = Depends(require_user_or_api), db: Session = Depends(get_db)):
+    """Transcribes the audio behind a link: a YouTube video, a podcast episode or feed (newest episode), or a media file."""
+    _enforce_rate_limit(_api_rate_limiter, request)
+    if not url_import_enabled():
+        raise HTTPException(status_code=403, detail="Transcribing links is disabled on this server.")
+    webhook_config = APP_CONFIG.get("webhook_settings", {})
+    if payload.callback_url and not is_allowed_callback_url(payload.callback_url, webhook_config.get("allowed_callback_urls", [])):
+        raise HTTPException(status_code=400, detail="Provided callback_url is not allowed.")
+    whisper_settings = APP_CONFIG.get("transcription_settings", {}).get("whisper", {})
+    try:
+        url = validate_media_url(payload.url)
+        model_size = resolve_whisper_model(payload.model_size, whisper_settings)
+        language = validate_whisper_language(payload.language)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _enforce_disk_space()
+
+    job_id = uuid.uuid4().hex
+    job = create_job(db=db, job=JobCreate(
+        id=job_id, user_id=user['sub'], task_type="transcription",
+        original_filename=url,  # replaced by the title once the recording is downloaded
+        input_filepath=str(PATHS.CHUNK_TMP_DIR / f"url_{job_id}" / "media"), callback_url=payload.callback_url,
+    ))
+    run_url_transcription_task(job_id, url, model_size, whisper_settings, APP_CONFIG, str(request.base_url),
+                               generate_timestamps=payload.generate_timestamps, language=language)
+    return job
+
+
+@app.post("/api/v1/jobs/{job_id}/next", response_model=JobSchema, status_code=status.HTTP_202_ACCEPTED)
+async def add_next_step(job_id: str, request: Request, payload: TaskPayload, user: dict = Depends(require_user_or_api), db: Session = Depends(get_db)):
+    """
+    Pipelines: runs a task on the result of a job. If the job is not finished yet, the new job
+    waits for it; it can have next steps of its own. A result that is a ZIP is processed file by file.
+    """
+    _enforce_rate_limit(_api_rate_limiter, request)
+    source = get_job(db, job_id)
+    if not source or source.user_id != user["sub"]:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if source.status in ("failed", "cancelled"):
+        raise HTTPException(status_code=400, detail="This job has no result to continue with.")
+    if source.task_type == "unzip":
+        raise HTTPException(status_code=400, detail="A batch can't be continued as a whole. Continue with the files in it.")
+    options = payload.model_dump(exclude={"task_type"})
+    _validate_task_options(payload.task_type, options, False)
+    suffix = Path(source.processed_filepath).suffix.lower() if source.processed_filepath else None  # None: a link that is still downloading
+    problem = input_problem(payload.task_type, options, suffix) if suffix is not None else ""
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    _enforce_disk_space()
+
+    step_id = uuid.uuid4().hex
+    is_batch = suffix == ".zip" and not options["output_format"].startswith("pandoc_academic_")
+    stem = Path(source.original_filename).stem if suffix else source.original_filename
+    name = f"{stem}{suffix or ''}"
+    step = create_job(db=db, job=JobCreate(
+        id=step_id, user_id=user["sub"], task_type="unzip" if is_batch else payload.task_type, original_filename=name, input_filepath="",
+        # Not there yet, but its extension tells which steps can follow.
+        processed_filepath=None if is_batch else str(PATHS.PROCESSED_DIR / f"{Path(safe_basename(name)).stem}_{step_id}{output_suffix_for(payload.task_type, options)}"),
+        source_job_id=job_id, step_options=json.dumps({**options, "task_type": payload.task_type}),
+    ))
+    db.refresh(source)
+    if source.status in FINAL_JOB_STATES:
+        start_next_steps_task(job_id)
+        db.expire_all()
+    return step
+
+
+@app.post("/api/v1/pdf/edit", response_model=JobSchema, status_code=status.HTTP_202_ACCEPTED)
+async def edit_pdf(request: Request, payload: PdfEditPayload, user: dict = Depends(require_user_or_api), db: Session = Depends(get_db)):
+    """Builds a PDF from pages of one or more PDF results, in the given order: merging, rearranging, rotating, removing pages."""
+    _enforce_rate_limit(_api_rate_limiter, request)
+    try:
+        options = resolve_pdf_options({"pdf_split_every": payload.split_every, "pdf_compress": payload.compress})
+        if not 1 <= len(payload.pages) <= MAX_PDF_PAGES:
+            raise ValueError(f"Choose between 1 and {MAX_PDF_PAGES} pages.")
+        if any(page.page < 1 or page.rotate not in ROTATIONS for page in payload.pages):
+            raise ValueError("Invalid page number or rotation.")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    paths = {}
+    for source_id in {page.job_id for page in payload.pages}:
+        source = get_job(db, source_id)
+        if not source or source.user_id != user["sub"] or source.status != "completed" or not source.processed_filepath:
+            raise HTTPException(status_code=404, detail="One of the PDFs no longer exists. Please add it again.")
+        path = ensure_path_is_safe(Path(source.processed_filepath), [PATHS.PROCESSED_DIR])
+        if path.suffix.lower() != ".pdf" or not path.is_file():
+            raise HTTPException(status_code=404, detail="One of the PDFs no longer exists. Please add it again.")
+        paths[source_id] = str(path)
+    _enforce_disk_space()
+
+    options["pages"] = [[paths[page.job_id], page.page, page.rotate] for page in payload.pages]
+    job_id = uuid.uuid4().hex
+    name = f"{Path(payload.name or get_job(db, payload.pages[0].job_id).original_filename).stem[:200]}.pdf"
+    output_path = PATHS.PROCESSED_DIR / f"{Path(safe_basename(name)).stem}_{job_id}{output_suffix_for('pdf', options)}"
+    job = create_job(db=db, job=JobCreate(
+        id=job_id, user_id=user["sub"], task_type="pdf", original_filename=name, input_filepath="",
+        input_filesize=sum(Path(path).stat().st_size for path in paths.values()), processed_filepath=str(output_path),
+    ))
+    run_pdf_task(job_id, None, str(output_path), options, APP_CONFIG, str(request.base_url))
+    db.refresh(job)
+    return job
+
+
+@app.get("/api/v1/tts-voices/sample")
+def get_voice_sample(request: Request, voice: str, user: dict = Depends(require_user_or_api)):
+    """
+    A short WAV with the voice. The first request for a voice starts making it and returns 202;
+    ask again until the sample is there. Samples are kept.
+    """
+    try:
+        validate_tts_model_name(voice)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not any(known["id"] == voice for known in available_tts_voices()):
+        raise HTTPException(status_code=404, detail="Unknown voice.")
+    sample_path = _voice_sample_path(voice)
+    if sample_path.is_file():
+        return FileResponse(sample_path, media_type="audio/wav", headers={"Cache-Control": "private, no-cache"})
+    error_path, pending_path = sample_path.with_suffix(".error"), sample_path.with_suffix(".pending")
+    if error_path.is_file():
+        message = error_path.read_text(encoding="utf-8")
+        error_path.unlink(missing_ok=True)  # the next request tries again
+        raise HTTPException(status_code=502, detail=f"This voice could not be loaded: {message}")
+    if not pending_path.is_file() or pending_path.stat().st_mtime < time.time() - VOICE_SAMPLE_WAIT_SECONDS:
+        _enforce_rate_limit(_api_rate_limiter, request)
+        _enforce_disk_space()
+        sample_path.parent.mkdir(exist_ok=True)
+        pending_path.touch()
+        make_voice_sample_task(voice, str(sample_path), APP_CONFIG.get("tts_settings", {}))
+    return JSONResponse({"status": "pending"}, status_code=202)
 
 
 # --- Chunked API endpoints (optional) ---
@@ -3585,96 +4310,20 @@ async def api_finalize_upload(
 
 
 # --------------------------------------------------------------------------------
-# --- AUTH & PAGE ROUTES
+# --- AUTH, PAGE, SETTINGS & JOB ROUTES
 # --------------------------------------------------------------------------------
-if not LOCAL_ONLY_MODE:
-    @app.get('/login')
-    async def login(request: Request):
-        if not check_oidc_availability():
-            logger.warning("OIDC not available, redirecting to home with error")
-            return RedirectResponse(url='/?error=auth_not_configured')
-        redirect_uri = _external_url(request, 'auth', APP_CONFIG.get("app_settings", {}).get("app_public_url"))
-        return await oauth.oidc.authorize_redirect(request, redirect_uri)
+app.include_router(
+    build_auth_router(
+        local_only_mode=LOCAL_ONLY_MODE,
+        oauth=oauth,
+        get_app_config=lambda: APP_CONFIG,
+        check_oidc_availability=check_oidc_availability,
+        get_current_user=get_current_user,
+        is_user_allowed=is_user_allowed,
+        enforce_auth_rate_limit=lambda request: _enforce_rate_limit(_auth_rate_limiter, request),
+    )
+)
 
-    @app.get('/auth')
-    async def auth(request: Request):
-        if not check_oidc_availability():
-            logger.warning("OIDC not available for authentication")
-            raise HTTPException(status_code=401, detail="Authentication system is not properly configured")
-
-        try:
-            token = await oauth.oidc.authorize_access_token(request)
-            id_token_claims = dict(token.get("userinfo") or {})
-            metadata = await oauth.oidc.load_server_metadata()
-            userinfo_claims = dict(await oauth.oidc.userinfo(token=token)) if metadata.get("userinfo_endpoint") else {}
-            if not userinfo_claims and not id_token_claims:
-                raise RuntimeError("OIDC provider returned neither userinfo nor id_token claims.")
-            user = compact_session_user(merge_oidc_user_claims(id_token_claims, userinfo_claims))
-            if not user.get("sub"):
-                raise RuntimeError("OIDC user claims are missing 'sub'.")
-        except Exception as e:
-            logger.error(f"Authentication failed: {e}")
-            raise HTTPException(status_code=401, detail="Authentication failed")
-        if not is_user_allowed(user):
-            logger.warning(f"Login rejected for '{user.get('email')}': not in auth_settings.allowed_users/allowed_domains.")
-            request.session.clear()
-            raise HTTPException(status_code=403, detail="This account is not allowed to use this service.")
-        request.session['user'] = user
-        id_token = fit_session_id_token(user, token.get('id_token'))
-        if id_token:
-            request.session['id_token'] = id_token
-        else:
-            request.session.pop('id_token', None)
-        return RedirectResponse(url='/')
-
-    @app.get("/logout")
-    async def logout(request: Request):
-        if not check_oidc_availability():
-            request.session.clear()
-            return RedirectResponse(url="/", status_code=302)
-
-        try:
-            # The metadata is fetched lazily; this worker may not have loaded it yet.
-            await oauth.oidc.load_server_metadata()
-            logout_endpoint = (
-                oauth.oidc.server_metadata.get("end_session_endpoint")
-                or _clean_oidc_url(APP_CONFIG.get("auth_settings", {}).get("oidc_end_session_endpoint"))
-            )
-            if not logout_endpoint:
-                request.session.clear()
-                logger.warning("OIDC 'end_session_endpoint' not found. Performing local-only logout.")
-                return RedirectResponse(url="/", status_code=302)
-
-            # RP-initiated logout: providers such as Keycloak require id_token_hint (or client_id)
-            # alongside post_logout_redirect_uri.
-            post_logout_uri = _external_url(request, "get_index", APP_CONFIG.get("app_settings", {}).get("app_public_url"))
-            params = {"post_logout_redirect_uri": post_logout_uri}
-            id_token = request.session.get("id_token")
-            if id_token:
-                params["id_token_hint"] = id_token
-            client_id = APP_CONFIG.get("auth_settings", {}).get("oidc_client_id")
-            if client_id:
-                params["client_id"] = client_id
-            separator = "&" if "?" in logout_endpoint else "?"
-            logout_url = f"{logout_endpoint}{separator}{urlencode(params)}"
-        except Exception as e:
-            logger.warning(f"Could not determine OIDC logout endpoint: {e}. Performing local-only logout.")
-            request.session.clear()
-            return RedirectResponse(url="/", status_code=302)
-
-        request.session.clear()
-        return RedirectResponse(url=logout_url, status_code=302)
-
-
-# This is for reverse proxies that use forward auth
-@app.get("/api/authz/forward-auth")
-async def forward_auth(request: Request):
-    if LOCAL_ONLY_MODE:
-        raise HTTPException(status_code=404, detail="Not available in LOCAL_ONLY mode.")
-    if not check_oidc_availability():
-        raise HTTPException(status_code=401, detail="Authentication system is not properly configured")
-    redirect_uri = _external_url(request, 'auth', APP_CONFIG.get("app_settings", {}).get("app_public_url"))
-    return await oauth.oidc.authorize_redirect(request, redirect_uri)
 
 @app.get("/")
 async def get_index(request: Request):
@@ -3694,12 +4343,18 @@ async def get_index(request: Request):
         "max_file_size_bytes": _max_upload_bytes(),
         "allowed_extensions": sorted(str(ext).lower() for ext in app_settings.get("allowed_all_extensions") or []),
         "ocr_extensions": sorted(OCR_IMAGE_EXTENSIONS | {".pdf"}),
+        "tts_extensions": sorted(TTS_EXTENSIONS),
     }
     return templates.TemplateResponse(request, "index.html", {
         "user": user, "is_admin": admin_status,
         "whisper_models": sorted(list(whisper_models)),
-        "conversion_tools": conversion_tools, "upload_limits": upload_limits, "local_only_mode": LOCAL_ONLY_MODE
+        "whisper_languages": WHISPER_LANGUAGES,
+        "conversion_tools": conversion_tools, "upload_limits": upload_limits, "local_only_mode": LOCAL_ONLY_MODE,
+        "url_import_enabled": url_import_enabled(),
+        "preview_extensions": sorted(TEXT_EXTENSIONS | MEDIA_TYPES.keys() | {".pdf"}),
+        "skip_characters": APP_CONFIG.get("tts_settings", {}).get("skip_characters") or "",
     })
+
 
 # --- Settings page & API ---
 # Editing a command template from the browser decides which programs the server executes, so it
@@ -3717,391 +4372,66 @@ def _validate_settings_payload(payload: dict) -> List[str]:
     )
 
 
-@app.get("/settings")
-async def get_settings_page(request: Request):
-    """Settings page: configuration for admins, history management for every user."""
-    user = get_current_user(request)
-    if not user:
-        return RedirectResponse(url="/", status_code=302)
-    admin_status = is_admin(request)
-    context = {"config": {}, "config_source": "", "secrets_set": {}, "user": user, "is_admin": admin_status,
-               "local_only_mode": LOCAL_ONLY_MODE, "allow_command_edits": ALLOW_COMMAND_EDITS,
-               "unavailable_tools": UNAVAILABLE_TOOLS, "ocr_languages": await run_in_threadpool(installed_ocr_languages)}
-    if not admin_status:
-        return templates.TemplateResponse(request, "settings.html", context)
+app.include_router(
+    build_settings_router(
+        templates=templates,
+        local_only_mode=LOCAL_ONLY_MODE,
+        allow_command_edits=ALLOW_COMMAND_EDITS,
+        get_app_config=lambda: APP_CONFIG,
+        get_paths=lambda: PATHS,
+        get_unavailable_tools=lambda: UNAVAILABLE_TOOLS,
+        get_current_user=get_current_user,
+        is_admin=is_admin,
+        require_admin=require_admin,
+        installed_ocr_languages=installed_ocr_languages,
+        validate_settings_payload=_validate_settings_payload,
+        load_app_config=load_app_config,
+        configure_oidc=_configure_oidc,
+    )
+)
 
-    # Deep copy: the normalization below must not mutate the live configuration.
-    current_config = copy.deepcopy(APP_CONFIG)
-    secrets_set = {}
-    for section, key in SECRET_SETTINGS:
-        section_data = current_config.setdefault(section, {})
-        secrets_set[key] = bool(section_data.get(key))
-        section_data[key] = ""
 
-    # Ensure all required nested dictionaries exist
-    current_config.setdefault("app_settings", {})
-    current_config.setdefault("auth_settings", {})
-    current_config["auth_settings"]["oidc_pkce"] = _oidc_pkce_enabled(current_config["auth_settings"])
-    current_config.setdefault("transcription_settings", {}).setdefault("whisper", {})
-    current_config.setdefault("tts_settings", {}).setdefault("piper", {}).setdefault("synthesis_config", {})
-    current_config.setdefault("conversion_tools", {})
-    current_config.setdefault("ocr_settings", {}).setdefault("ocrmypdf", {})
-
-    # Fix potential format issues in conversion tools - ensure 'formats' is always a dict
-    for tool_id, tool_config in current_config.get("conversion_tools", {}).items():
-        if "formats" in tool_config:
-            formats_data = tool_config["formats"]
-            if isinstance(formats_data, list):
-                # Convert list back to dict format - this handles cases where JS processing created a list
-                formats_dict = {}
-                for item in formats_data:
-                    if isinstance(item, str) and ':' in item:
-                        parts = item.split(':', 1)  # Split only on first colon to handle values with colons
-                        key = parts[0].strip()
-                        value = parts[1].strip() if len(parts) > 1 else ""
-                        if key:  # Only add if key is not empty
-                            formats_dict[key] = value
-                tool_config["formats"] = formats_dict
-            elif not isinstance(formats_data, dict):
-                # If it's neither list nor dict, set to empty dict
-                tool_config["formats"] = {}
-
-    # Determine the source file for display purposes
-    config_source = "none"
-    if PATHS.SETTINGS_FILE.exists():
-        config_source = str(PATHS.SETTINGS_FILE.name)
-    elif PATHS.DEFAULT_SETTINGS_FILE.exists():
-        config_source = str(PATHS.DEFAULT_SETTINGS_FILE.name)
-
-    context.update({"config": current_config, "config_source": config_source, "secrets_set": secrets_set})
-    return templates.TemplateResponse(request, "settings.html", context)
-
-@app.post("/settings/save")
-async def save_settings(
-    request: Request, new_config_from_ui: Dict = Body(...), admin: bool = Depends(require_admin)
-):
-    """Safely updates settings.yml by merging UI changes with the existing file."""
-    tmp_path = PATHS.SETTINGS_FILE.with_suffix(".tmp")
-    user = get_current_user(request)
-    try:
-        if not new_config_from_ui:
-            if PATHS.SETTINGS_FILE.exists():
-                PATHS.SETTINGS_FILE.unlink()
-                logger.info(f"Admin '{user.get('email')}' reverted to default settings.")
-            load_app_config()
-            _configure_oidc()
-            return JSONResponse({"message": "Settings reverted to default."})
-
-        # Pre-process the incoming config to fix formatting issues
-        processed_config = _preprocess_settings_for_saving(new_config_from_ui)
-        _drop_blank_secrets(processed_config)
-        errors = _validate_settings_payload(processed_config)
-        if errors:
-            logger.warning(f"Rejected settings update from admin '{user.get('email')}': {errors}")
-            raise HTTPException(status_code=400, detail=" ".join(errors[:10]))
-
-        try:
-            with PATHS.SETTINGS_FILE.open("r", encoding="utf8") as f:
-                current_config_on_disk = yaml.safe_load(f) or {}
-        except FileNotFoundError:
-            current_config_on_disk = {}
-
-        merged_config = deep_merge(processed_config, current_config_on_disk)
-
-        with tmp_path.open("w", encoding="utf8") as f:
-            yaml.safe_dump(merged_config, f, default_flow_style=False, sort_keys=False, width=float('inf'))
-
-        tmp_path.replace(PATHS.SETTINGS_FILE)
-        logger.info(f"Admin '{user.get('email')}' updated settings.yml.")
-        load_app_config()
-        _configure_oidc()
-        return JSONResponse({"message": "Settings saved successfully."})
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"Failed to update settings for admin '{user.get('email')}'")
-        if tmp_path.exists(): tmp_path.unlink()
-        raise HTTPException(status_code=500, detail=f"Could not save settings.yml: {e}")
-
-# --------------------------------------------------------------------------------
-# --- JOB MANAGEMENT & UTILITY ROUTES
-# --------------------------------------------------------------------------------
 def _delete_job_files(jobs) -> tuple[int, list]:
-    """Deletes the processed files of the given jobs. Returns (deleted_count, failed_names)."""
-    deleted_count, errors = 0, []
-    for job in jobs:
-        if job.processed_filepath:
-            try:
-                p = ensure_path_is_safe(Path(job.processed_filepath), [PATHS.PROCESSED_DIR])
-                if p.is_file():
-                    p.unlink()
-                    deleted_count += 1
-            except Exception:
-                errors.append(Path(job.processed_filepath).name)
-                logger.exception(f"Could not delete file {Path(job.processed_filepath).name}")
-    return deleted_count, errors
-
-
-FINAL_JOB_STATES = ("completed", "failed", "cancelled")
-MAX_SELECTED_JOBS = 1000
+    return _delete_job_files_in(jobs, PATHS.PROCESSED_DIR)
 
 
 def delete_jobs_and_files(db: Session, jobs: list) -> tuple[list, int]:
-    """
-    Deletes jobs with their processed files (and the inputs of jobs that never started).
-    Active jobs are cancelled first so running tools get killed. Returns (deleted_ids, files_deleted).
-    """
-    active_ids = [job.id for job in jobs if job.status in ("pending", "processing")]
-    if active_ids:
-        db.query(Job).filter(Job.id.in_(active_ids)).update({"status": "cancelled"}, synchronize_session=False)
-        db.commit()
-    files_deleted, _errors = _delete_job_files(jobs)
-    for job in jobs:
-        if job.id in active_ids and job.input_filepath:
-            try:
-                input_path = ensure_path_is_safe(Path(job.input_filepath), [PATHS.UPLOADS_DIR, PATHS.CHUNK_TMP_DIR])
-                input_path.unlink(missing_ok=True)
-            except Exception:
-                logger.debug(f"Could not remove input of deleted job {job.id}", exc_info=True)
-    deleted_ids = [job.id for job in jobs]
-    for start in range(0, len(deleted_ids), 500):
-        db.query(Job).filter(Job.id.in_(deleted_ids[start:start + 500])).delete(synchronize_session=False)
-    db.commit()
-    return deleted_ids, files_deleted
+    return _delete_jobs_and_files_in(db, jobs, PATHS.PROCESSED_DIR, [PATHS.UPLOADS_DIR, PATHS.CHUNK_TMP_DIR])
 
 
-@app.post("/jobs/delete")
-def delete_selected_jobs(payload: JobSelection, db: Session = Depends(get_db), user: dict = Depends(require_user_or_api)):
-    """Deletes the selected jobs of the current user, their files and, for ZIP batches, their sub-jobs."""
-    job_ids = list(dict.fromkeys(payload.job_ids))[:MAX_SELECTED_JOBS]
-    if not job_ids:
-        raise HTTPException(status_code=400, detail="No job IDs provided.")
-    jobs = db.query(Job).filter(Job.id.in_(job_ids), Job.user_id == user['sub']).all()
-    batch_ids = [job.id for job in jobs if job.task_type == "unzip"]
-    if batch_ids:
-        known = {job.id for job in jobs}
-        jobs += [child for child in db.query(Job).filter(Job.parent_job_id.in_(batch_ids), Job.user_id == user['sub']).all()
-                 if child.id not in known]
-    deleted_ids, files_deleted = delete_jobs_and_files(db, jobs)
-    logger.info(f"User {user['sub']} deleted {len(deleted_ids)} jobs and {files_deleted} files.")
-    return {"deleted": deleted_ids, "files_deleted": files_deleted}
+app.include_router(
+    build_jobs_router(
+        get_db=get_db,
+        require_user=require_user,
+        require_user_or_api=require_user_or_api,
+        get_paths=lambda: PATHS,
+    )
+)
 
 
-@app.post("/settings/clear-history")
-def clear_job_history(db: Session = Depends(get_db), user: dict = Depends(require_user)):
-    """
-    Deletes the user's job records together with their processed files (they'd be unreachable
-    otherwise). Running jobs are cancelled first, so their converters are stopped.
-    """
-    try:
-        deleted_ids, files_deleted = delete_jobs_and_files(db, db.query(Job).filter(Job.user_id == user['sub']).all())
-        logger.info(f"Cleared {len(deleted_ids)} jobs and {files_deleted} files for user {user['sub']}.")
-        return {"deleted_count": len(deleted_ids), "files_deleted": files_deleted}
-    except Exception:
-        db.rollback()
-        logger.exception("Failed to clear job history")
-        raise HTTPException(status_code=500, detail="Database error while clearing history.")
-
-@app.post("/settings/delete-files")
-def delete_processed_files(db: Session = Depends(get_db), user: dict = Depends(require_user)):
-    # All of the user's jobs, not just the 100 most recent ones.
-    deleted_count, errors = _delete_job_files(get_jobs(db, user_id=user['sub'], limit=None))
-    if errors:
-        raise HTTPException(status_code=500, detail=f"Could not delete some files: {', '.join(errors)}")
-    logger.info(f"Deleted {deleted_count} files for user {user['sub']}.")
-    return {"deleted_count": deleted_count}
-
-@app.post("/job/{job_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
-def cancel_job(job_id: str, db: Session = Depends(get_db), user: dict = Depends(require_user)):
-    job = get_job(db, job_id)
-    if not job or job.user_id != user['sub']:
-        raise HTTPException(status_code=404, detail="Job not found.")
-    if job.status in ["pending", "processing"]:
-        job = update_job_status(db, job_id, status="cancelled")
-        # The updated job lets the page show the new state without waiting for its next poll.
-        return {"message": "Job cancellation requested.", "job": JobSchema.model_validate(job).model_dump() if job else None}
-    raise HTTPException(status_code=400, detail=f"Job is already in a final state ({job.status}).")
-
-JOB_HISTORY_LIMIT = 100
-MAX_CHANGED_JOBS = 5000
+def render_pdf_page(path: Path, page: int, size: int) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="filewizard-page-") as work_dir:
+        target = Path(work_dir) / "page"
+        run_command(render_command(path, page, size, target), timeout=30)
+        return target.with_suffix(".jpg").read_bytes()
 
 
-def _parse_timestamp(value: str) -> datetime:
-    """Parses an ISO 8601 timestamp (as sent in JobSchema) into the naive UTC the database stores."""
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
-        raise HTTPException(status_code=400, detail=f"Invalid timestamp '{value}'.")
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    return parsed
+app.include_router(
+    build_files_router(
+        get_db=get_db,
+        require_user_or_api=require_user_or_api,
+        get_paths=lambda: PATHS,
+        render_page=render_pdf_page,
+    )
+)
 
-
-@app.get("/jobs", response_model=List[JobSchema])
-def get_all_jobs(since: Optional[str] = None, db: Session = Depends(get_db), user: dict = Depends(require_user)):
-    """
-    Without `since`: the user's most recent jobs, each ZIP batch together with all of its sub-jobs
-    (sub-jobs don't count towards the limit, so a big batch can't push its own parent out of the list).
-    With `since` (an ISO timestamp, e.g. the newest updated_at seen so far): only the jobs created or
-    changed at or after that time, which keeps polling cheap.
-    """
-    if since:
-        return (db.query(Job)
-                .filter(Job.user_id == user['sub'], Job.updated_at >= _parse_timestamp(since))
-                .order_by(Job.updated_at)
-                .limit(MAX_CHANGED_JOBS)
-                .all())
-    jobs = (db.query(Job)
-            .filter(Job.user_id == user['sub'], Job.parent_job_id.is_(None))
-            .order_by(Job.created_at.desc())
-            .limit(JOB_HISTORY_LIMIT)
-            .all())
-    batch_ids = [job.id for job in jobs if job.task_type == "unzip"]
-    for start in range(0, len(batch_ids), 500):
-        jobs += (db.query(Job)
-                 .filter(Job.parent_job_id.in_(batch_ids[start:start + 500]), Job.user_id == user['sub'])
-                 .order_by(Job.created_at.desc())
-                 .all())
-    return jobs
-
-@app.get("/job/{job_id}", response_model=JobSchema)
-def get_job_status(job_id: str, db: Session = Depends(get_db), user: dict = Depends(require_user_or_api)):
-    job = get_job(db, job_id)
-    if not job or job.user_id != user['sub']:
-        raise HTTPException(status_code=404, detail="Job not found.")
-    return job
-
-
-
-class JobStatusRequest(BaseModel):
-    job_ids: TypingList[str]
-
-@app.post("/api/v1/jobs/status", response_model=TypingList[JobSchema])
-def get_jobs_status(payload: JobStatusRequest, db: Session = Depends(get_db), user: dict = Depends(require_user_or_api)):
-    """
-    Accepts a list of job IDs and returns their current status.
-    This is used by the frontend for polling active jobs.
-    """
-    if not payload.job_ids:
-        return []
-    
-    # Fetch all requested jobs from the database in a single query
-    jobs = db.query(Job).filter(Job.id.in_(payload.job_ids), Job.user_id == user['sub']).all()
-    return jobs
-
-
-
-@app.get("/download/{filename}")
-def download_file(filename: str, db: Session = Depends(get_db), user: dict = Depends(require_user_or_api)):
-    file_path = ensure_path_is_safe(PATHS.PROCESSED_DIR / filename, [PATHS.PROCESSED_DIR])
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="File not found.")
-    # API users can download files they own via webhook URL. UI users need session.
-    job_owner_id = user.get('sub') if user else None
-    job = db.query(Job).filter(Job.processed_filepath == str(file_path), Job.user_id == job_owner_id).first()
-    if not job:
-        raise HTTPException(status_code=403, detail="You do not have permission to download this file.")
-    download_filename = Path(job.original_filename).stem + Path(job.processed_filepath).suffix
-    return FileResponse(path=file_path, filename=download_filename, media_type="application/octet-stream")
-
-def _content_disposition(filename: str) -> str:
-    """Attachment header with an ASCII fallback and an RFC 5987 UTF-8 name."""
-    fallback = safe_basename(filename)
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
-
-
-# Formats that are compressed already; they are stored in ZIP downloads as they are.
-PRECOMPRESSED_SUFFIXES = frozenset({
-    ".7z", ".aac", ".avif", ".azw3", ".bz2", ".cbz", ".docx", ".epub", ".flac", ".gif", ".gz", ".heic",
-    ".heif", ".jpeg", ".jpg", ".jxl", ".m4a", ".m4v", ".mkv", ".mobi", ".mov", ".mp3", ".mp4", ".odp",
-    ".ods", ".odt", ".ogg", ".opus", ".pdf", ".png", ".pptx", ".webm", ".webp", ".xlsx", ".xz", ".zip",
-})
-
-
-def _zip_files_response(entries: List[tuple], download_name: str) -> StreamingResponse:
-    """
-    Builds a ZIP of (path, archive_name) entries in a spooled temp file (memory up to 32 MB,
-    disk beyond) and streams it. Call via run_in_threadpool: zipping blocks.
-    """
-    spool = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
-    used_names = set()
-    with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as zip_file:
-        for file_path, arcname in entries:
-            stem, suffix = Path(arcname).stem, Path(arcname).suffix
-            unique_name, counter = arcname, 1
-            while unique_name in used_names:
-                counter += 1
-                unique_name = f"{stem} ({counter}){suffix}"
-            used_names.add(unique_name)
-            # Deflating media, PDFs or Office files costs a lot of CPU and saves next to nothing.
-            compress_type = zipfile.ZIP_STORED if Path(file_path).suffix.lower() in PRECOMPRESSED_SUFFIXES else zipfile.ZIP_DEFLATED
-            zip_file.write(file_path, arcname=unique_name, compress_type=compress_type)
-    spool.seek(0)
-
-    def iter_file():
-        try:
-            while chunk := spool.read(1024 * 1024):
-                yield chunk
-        finally:
-            spool.close()
-
-    return StreamingResponse(iter_file(), media_type="application/zip",
-                             headers={"Content-Disposition": _content_disposition(download_name)})
-
-
-@app.post("/download/batch", response_class=StreamingResponse)
-async def download_batch(request: Request, db: Session = Depends(get_db), user: dict = Depends(require_user_or_api)):
-    """
-    ZIP of the selected jobs' results. Takes JSON ({"job_ids": [...]}) or a form with repeated
-    job_ids fields; the web UI submits a form so the browser streams the download to disk.
-    """
-    if request.headers.get("content-type", "").startswith(("application/x-www-form-urlencoded", "multipart/form-data")):
-        job_ids = [str(v) for v in (await request.form()).getlist("job_ids")]
-    else:
-        try:
-            job_ids = JobSelection.model_validate(await request.json()).job_ids
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Expected {\"job_ids\": [...]}.")
-    job_ids = list(dict.fromkeys(job_ids))[:MAX_SELECTED_JOBS]
-    if not job_ids:
-        raise HTTPException(status_code=400, detail="No job IDs provided.")
-
-    entries = []
-    for job in db.query(Job).filter(Job.id.in_(job_ids), Job.user_id == user['sub'], Job.status == 'completed').all():
-        if job.processed_filepath:
-            file_path = ensure_path_is_safe(Path(job.processed_filepath), [PATHS.PROCESSED_DIR])
-            if file_path.exists():
-                entries.append((file_path, f"{Path(safe_basename(job.original_filename)).stem}_{job.id}{file_path.suffix}"))
-
-    return await run_in_threadpool(_zip_files_response, entries, f"file-wizard-batch-{uuid.uuid4().hex[:8]}.zip")
-
-@app.get("/download/zip-batch/{job_id}", response_class=StreamingResponse)
-async def download_zip_batch(job_id: str, db: Session = Depends(get_db), user: dict = Depends(require_user_or_api)):
-    """Downloads all processed files from a ZIP upload batch as a new ZIP file."""
-    parent_job = get_job(db, job_id)
-    if not parent_job or parent_job.user_id != user['sub']:
-        raise HTTPException(status_code=404, detail="Parent job not found.")
-    if parent_job.task_type != 'unzip':
-        raise HTTPException(status_code=400, detail="This job is not a batch upload.")
-
-    child_jobs = db.query(Job).filter(Job.parent_job_id == job_id, Job.status == 'completed').all()
-    if not child_jobs:
-        raise HTTPException(status_code=404, detail="No completed sub-jobs found for this batch.")
-
-    entries = []
-    for job in child_jobs:
-        if job.processed_filepath:
-            file_path = ensure_path_is_safe(Path(job.processed_filepath), [PATHS.PROCESSED_DIR])
-            if file_path.exists():
-                # Create a more user-friendly name inside the zip
-                entries.append((file_path, f"{Path(safe_basename(job.original_filename)).stem}{file_path.suffix}"))
-
-    if not entries:
-         raise HTTPException(status_code=404, detail="No processed files found for the completed sub-jobs.")
-
-    batch_filename = f"{Path(parent_job.original_filename).stem}_processed.zip"
-    return await run_in_threadpool(_zip_files_response, entries, batch_filename)
+app.include_router(
+    build_api_keys_router(
+        get_db=get_db,
+        require_user=require_user,
+        enforce_api_rate_limit=lambda request: _enforce_rate_limit(_api_rate_limiter, request),
+    )
+)
 
 @app.get("/api/v1/supported-formats/{file_extension}")
 async def get_supported_formats_for_file_type(file_extension: str, user: dict = Depends(require_user_or_api)):

@@ -6,13 +6,18 @@ import mimetypes
 import os
 import re
 import shlex
+import shutil
+import threading
+import time
 import zipfile
+from collections import deque
 from pathlib import Path
 from string import Formatter
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from starlette.datastructures import Headers
+from starlette.requests import Request
 from werkzeug.utils import secure_filename
 
 logger = logging.getLogger(__name__)
@@ -22,7 +27,10 @@ UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 MAX_UPLOAD_CHUNKS = 100_000
 ZIP_JUNK_RE = re.compile(r"(^|/)(__MACOSX/|\._|\.DS_Store$|Thumbs\.db$)")
 _TTS_NAME_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# Ids of Phonon's catalogue voices are random and may start with "_" or "-". They are never part of a command line.
+_PHONON_VOICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _OCR_LANG_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
+_WHISPER_LANG_RE = re.compile(r"^[a-z]{2,3}$")
 
 ALLOWED_COMMAND_VARS = frozenset({
     "input", "output", "output_dir", "output_ext", "quality", "speed", "preset",
@@ -40,6 +48,91 @@ def env_flag(name: str, default: bool = False) -> bool:
 
 def env_list(name: str) -> List[str]:
     return [v.strip() for v in os.environ.get(name, "").split(",") if v.strip()]
+
+
+def env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        logger.warning(f"Invalid integer for {name}={raw!r}; using default {default}.")
+        return default
+
+
+def check_free_disk_space(paths: List[Path], min_free_mb: int) -> None:
+    """Raises RuntimeError if free disk space on any target path is below min_free_mb."""
+    if min_free_mb <= 0:
+        return
+    min_bytes = min_free_mb * 1024 * 1024
+    checked_devices = set()
+    for path in paths:
+        try:
+            target = path if path.exists() else path.parent
+            dev = target.stat().st_dev
+            if dev in checked_devices:
+                continue
+            checked_devices.add(dev)
+            free_bytes = shutil.disk_usage(target).free
+        except OSError as exc:
+            logger.warning(f"Could not check free disk space for {path}: {exc}")
+            continue
+        if free_bytes < min_bytes:
+            free_mb = free_bytes / (1024 * 1024)
+            raise RuntimeError(
+                f"Insufficient free disk space ({free_mb:.0f} MB available; at least {min_free_mb} MB required)."
+            )
+
+
+def client_ip(request: Request) -> str:
+    """Returns the caller IP for rate limiting (first X-Forwarded-For hop, else socket peer)."""
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
+class RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter (0 = disabled)."""
+
+    def __init__(self, max_requests: int, window_seconds: int = 60, max_keys: int = 10_000):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self.max_keys = max_keys
+        self._lock = threading.Lock()
+        self._hits: Dict[str, deque] = {}
+
+    def check(self, key: str, now: Optional[float] = None) -> Tuple[bool, int]:
+        """Returns (allowed, retry_after_seconds)."""
+        if self.max_requests <= 0:
+            return True, 0
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - self.window_seconds
+        with self._lock:
+            bucket = self._hits.get(key)
+            if bucket is None:
+                if len(self._hits) >= self.max_keys:
+                    stale = [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]
+                    for k in stale:
+                        del self._hits[k]
+                    if len(self._hits) >= self.max_keys:
+                        self._hits.pop(next(iter(self._hits)))
+                bucket = deque()
+                self._hits[key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, int(self.window_seconds - (ts - bucket[0])) + 1)
+                return False, retry_after
+            bucket.append(ts)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
 
 
 def ensure_path_is_safe(p: Path, allowed_bases: List[Path]) -> Path:
@@ -127,13 +220,29 @@ def resolve_whisper_model(model_size: Optional[str], whisper_settings: dict) -> 
     return model_size
 
 
+def validate_whisper_language(language: Optional[str]) -> Optional[str]:
+    """Validates an optional ISO 639-1/2 Whisper language code; blank or 'auto' returns None (auto-detect)."""
+    if language is None:
+        return None
+    cleaned = str(language).strip().lower()
+    if cleaned in ("", "auto"):
+        return None
+    if _WHISPER_LANG_RE.fullmatch(cleaned):
+        return cleaned
+    raise ValueError(
+        f"Invalid transcription language '{language}'. Use a 2-3 letter ISO 639 code (e.g. 'en', 'de', 'es') or leave empty for auto-detect."
+    )
+
+
 def validate_tts_model_name(model_name: Optional[str]) -> str:
-    """Accepts 'piper/<voice>', '<voice>' (Piper) or 'kokoro/<lang>/<voice>'."""
+    """Accepts '<voice>' (Piper), 'piper/<voice>', or '<engine>/<language>/<voice>' for Kokoro, Phonon and Qwen3."""
     if not isinstance(model_name, str) or not model_name:
         raise ValueError("A TTS voice (model_name) is required.")
     parts = model_name.split("/")
     engine, names = (parts[0], parts[1:]) if len(parts) > 1 else ("piper", parts)
-    expected = {"piper": 1, "kokoro": 2}.get(engine)
+    expected = {"piper": 1, "kokoro": 2, "phonon": 2, "qwen3": 2}.get(engine)
+    if engine == "phonon" and len(names) == 2 and _PHONON_VOICE_RE.fullmatch(names[1]):
+        names = [names[0], "x"]  # checked; only the language is left
     if expected != len(names) or not all(_TTS_NAME_PART_RE.fullmatch(n) and ".." not in n for n in names):
         raise ValueError(f"Invalid TTS voice '{model_name}'.")
     return model_name
@@ -232,3 +341,45 @@ def build_csp(frame_ancestors: str) -> str:
         "img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; "
         f"base-uri 'self'; form-action 'self'; frame-ancestors {frame_ancestors}"
     )
+
+
+def is_allowed_callback_url(url: str, allowed: List[str]) -> bool:
+    """
+    Validates a webhook callback_url against webhook_settings.allowed_callback_urls.
+    Requires http(s), matches scheme + host[:port], enforces path-boundary prefixes when
+    an allowed URL includes a path, and matches exact host[:port] for bare host entries.
+    """
+    if not url or not allowed:
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    target_host = host_key(parsed.netloc)
+    target_path = parsed.path or "/"
+
+    for entry in allowed:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        raw = entry.strip()
+        try:
+            ap = urlparse(raw)
+        except ValueError:
+            continue
+        if ap.scheme and ap.netloc:
+            if scheme != ap.scheme.lower() or target_host != host_key(ap.netloc):
+                continue
+            allowed_path = (ap.path or "").rstrip("/")
+            if not allowed_path:
+                return True
+            if target_path == allowed_path or target_path.startswith(allowed_path + "/"):
+                return True
+        else:
+            # Bare host[:port] entry (no scheme) must match the exact host, never a prefix like host.evil.com.
+            bare_host = host_key(raw.split("/", 1)[0])
+            if bare_host and target_host == bare_host:
+                return True
+    return False

@@ -13,9 +13,15 @@ faster-whisper
 ocrmypdf
 pytesseract
 pypdf
+# Transcribing links; the "deno" extra is the JavaScript runtime YouTube needs
+yt-dlp[default,deno]
 piper-tts
+ptts
 kokoro-tts
 Pillow
+
+# Document conversion: a pandoc with its data files built in, which --sandbox needs (see filewizard/sandbox.py)
+pypandoc_binary
 
 # Configuration & Utilities
 python-dotenv
@@ -24,6 +30,7 @@ itsdangerous
 authlib
 httpx
 PyYAML
+markdown-it-py
 pydantic
 pydantic-settings
 python-multipart
